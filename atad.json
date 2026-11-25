@@ -1,0 +1,11 @@
+{
+  "template": "atad-2026-2027-v1-rust",
+  "name": "Dodenciu Rares",
+  "group": "1",
+  "student_id": 374809,
+  "email": "rares.dodenciu@student.upt.ro",
+  "project": 11,
+  "project_title": "Project 11 - Database Migration Manager",
+  "language": "rust",
+  "run_command": "docker run --rm -p 8080:8080 ghcr.io/rares16/database_migration-learning_rust-:latest"
+}
