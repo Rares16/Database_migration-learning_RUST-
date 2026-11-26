@@ -7,6 +7,7 @@
 //! `--version` must also keep working. It prints one line of JSON and exits 0,
 //! before the async runtime starts.
 
+mod error;
 mod state;
 mod version;
 
@@ -103,13 +104,6 @@ async fn index() -> impl IntoResponse {
 async fn reset(State(state): State<SharedState>) -> impl IntoResponse {
     state.lock().expect("state mutex poisoned").reset();
     StatusCode::NO_CONTENT
-}
-
-/// The error shape the common contract requires. Use it for every failure
-/// rather than building the JSON by hand at each call site.
-#[allow(dead_code)]
-fn error(status: StatusCode, code: &str, message: &str) -> impl IntoResponse {
-    (status, Json(json!({ "error": code, "message": message })))
 }
 
 #[cfg(test)]
