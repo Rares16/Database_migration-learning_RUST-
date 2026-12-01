@@ -17,14 +17,16 @@ use std::time::Instant;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::{Html, IntoResponse},
     routing::{get, post},
 };
+use serde::Deserialize;
 use serde_json::json;
 
-use state::SharedState;
+use error::AppError;
+use state::{Database, SharedState};
 
 /// The moment the process came up; `/health` reports the difference.
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -53,6 +55,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- the common contract: four routes, identical in every project ------
     let app = Router::new()
+        .route("/databases", post(create_database))
         .route("/version", get(version_route))
         .route("/health", get(health))
         .route("/", get(index))
@@ -73,6 +76,35 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct CreateDatabaseRequest {
+    name: String,
+    dsn: String,
+}
+
+async fn create_database(
+    State(state): State<SharedState>,
+    payload: Result<Json<CreateDatabaseRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Database>), AppError> {
+    let Json(req) = payload?;
+    let name = req.name.trim();
+    let dsn = req.dsn.trim();
+
+    if name.is_empty() {
+        return Err(AppError::Validation("name must not be empty".into()));
+    }
+    if dsn.is_empty() {
+        return Err(AppError::Validation("dsn must not be empty".into()));
+    }
+
+    let db = state
+        .lock()
+        .expect("state mutex poisoned")
+        .add_database(name.to_string(), dsn.to_string());
+
+    Ok((StatusCode::CREATED, Json(db)))
 }
 
 async fn version_route() -> impl IntoResponse {
@@ -109,13 +141,17 @@ async fn reset(State(state): State<SharedState>) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use axum::extract::FromRequest;
+    use axum::http::Request;
+    use serde_json::Value;
 
     #[tokio::test]
     async fn reset_handler_returns_no_content_and_clears_state() {
         let shared = state::shared();
         {
             let mut guard = shared.lock().expect("state mutex poisoned");
-            guard.next_database_id = 4;
+            guard.add_database("dev".into(), "postgres://localhost/dev".into());
             guard.next_migration_id = 7;
         }
 
@@ -125,5 +161,91 @@ mod tests {
         let guard = shared.lock().expect("state mutex poisoned");
         assert_eq!(guard.next_database_id, 1);
         assert_eq!(guard.next_migration_id, 1);
+        assert!(guard.databases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_database_assigns_ids_and_returns_created() {
+        let shared = state::shared();
+
+        let (status, Json(first)) = create_database(
+            State(shared.clone()),
+            Ok(Json(CreateDatabaseRequest {
+                name: " dev ".into(),
+                dsn: "postgres://postgres:postgres@db:5432/dev".into(),
+            })),
+        )
+        .await
+        .expect("valid request should succeed");
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(first.id, 1);
+        assert_eq!(first.name, "dev");
+
+        let (status2, Json(second)) = create_database(
+            State(shared),
+            Ok(Json(CreateDatabaseRequest {
+                name: "prod".into(),
+                dsn: "postgres://postgres:postgres@db:5432/prod".into(),
+            })),
+        )
+        .await
+        .expect("second request should succeed");
+
+        assert_eq!(status2, StatusCode::CREATED);
+        assert_eq!(second.id, 2);
+    }
+
+    #[tokio::test]
+    async fn create_database_rejects_empty_fields() {
+        let shared = state::shared();
+
+        let err = create_database(
+            State(shared.clone()),
+            Ok(Json(CreateDatabaseRequest {
+                name: "   ".into(),
+                dsn: "postgres://localhost/dev".into(),
+            })),
+        )
+        .await
+        .expect_err("empty name should fail");
+        assert_eq!(err, AppError::Validation("name must not be empty".into()));
+
+        let err = create_database(
+            State(shared),
+            Ok(Json(CreateDatabaseRequest {
+                name: "dev".into(),
+                dsn: "".into(),
+            })),
+        )
+        .await
+        .expect_err("empty dsn should fail");
+        assert_eq!(err, AppError::Validation("dsn must not be empty".into()));
+    }
+
+    #[tokio::test]
+    async fn create_database_rejects_malformed_json_with_validation_error() {
+        let shared = state::shared();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/databases")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"name":"dev"}"#))
+            .expect("request should build");
+
+        let payload = Result::<Json<CreateDatabaseRequest>, JsonRejection>::from_request(req, &())
+            .await
+            .expect("Result<Json, JsonRejection> extraction never fails");
+
+        let response = create_database(State(shared), payload)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body should be readable");
+        let body: Value = serde_json::from_slice(&bytes).expect("body should be json");
+        assert_eq!(body["error"], "validation");
     }
 }

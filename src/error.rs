@@ -1,17 +1,26 @@
 use axum::{
     Json,
+    extract::rejection::JsonRejection,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum AppError {
     Validation(String),
+    #[allow(dead_code)]
     NotFound(String),
+    #[allow(dead_code)]
     Conflict(String),
+    #[allow(dead_code)]
     Unprocessable(String),
+}
+
+impl From<JsonRejection> for AppError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::Validation(rejection.body_text())
+    }
 }
 
 impl IntoResponse for AppError {
