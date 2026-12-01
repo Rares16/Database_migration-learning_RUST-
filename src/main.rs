@@ -8,6 +8,7 @@
 //! before the async runtime starts.
 
 mod error;
+mod migration;
 mod state;
 mod version;
 
@@ -17,15 +18,19 @@ use std::time::Instant;
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{
+        Path, State,
+        rejection::{JsonRejection, PathRejection},
+    },
     http::StatusCode,
     response::{Html, IntoResponse},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use error::AppError;
+use migration::Migration;
 use state::{Database, SharedState};
 
 /// The moment the process came up; `/health` reports the difference.
@@ -56,6 +61,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // ---- the common contract: four routes, identical in every project ------
     let app = Router::new()
         .route("/databases", post(create_database))
+        .route("/migrations", post(create_migration))
+        .route("/migrations/{id}", put(update_migration))
         .route("/version", get(version_route))
         .route("/health", get(health))
         .route("/", get(index))
@@ -89,15 +96,8 @@ async fn create_database(
     payload: Result<Json<CreateDatabaseRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Database>), AppError> {
     let Json(req) = payload?;
-    let name = req.name.trim();
-    let dsn = req.dsn.trim();
-
-    if name.is_empty() {
-        return Err(AppError::Validation("name must not be empty".into()));
-    }
-    if dsn.is_empty() {
-        return Err(AppError::Validation("dsn must not be empty".into()));
-    }
+    let name = require_non_empty(&req.name, "name")?;
+    let dsn = require_non_empty(&req.dsn, "dsn")?;
 
     let db = state
         .lock()
@@ -105,6 +105,70 @@ async fn create_database(
         .add_database(name.to_string(), dsn.to_string());
 
     Ok((StatusCode::CREATED, Json(db)))
+}
+
+#[derive(Deserialize)]
+struct CreateMigrationRequest {
+    name: String,
+    up: String,
+    down: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateMigrationRequest {
+    name: Option<String>,
+    up: String,
+    down: String,
+}
+
+fn require_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, AppError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Validation(format!("{field} must not be empty")));
+    }
+    Ok(trimmed)
+}
+
+async fn create_migration(
+    State(state): State<SharedState>,
+    payload: Result<Json<CreateMigrationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Migration>), AppError> {
+    let Json(req) = payload?;
+    let name = require_non_empty(&req.name, "name")?;
+    let up = require_non_empty(&req.up, "up")?;
+    let down = require_non_empty(&req.down, "down")?;
+
+    let migration = state.lock().expect("state mutex poisoned").add_migration(
+        name.to_string(),
+        up.to_string(),
+        down.to_string(),
+    );
+
+    Ok((StatusCode::CREATED, Json(migration)))
+}
+
+async fn update_migration(
+    State(state): State<SharedState>,
+    id: Result<Path<u64>, PathRejection>,
+    payload: Result<Json<UpdateMigrationRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Migration>), AppError> {
+    let Path(id) = id?;
+    let Json(req) = payload?;
+
+    let name = match req.name.as_deref() {
+        Some(raw) => Some(require_non_empty(raw, "name")?.to_string()),
+        None => None,
+    };
+    let up = require_non_empty(&req.up, "up")?;
+    let down = require_non_empty(&req.down, "down")?;
+
+    let updated = state
+        .lock()
+        .expect("state mutex poisoned")
+        .update_migration(id, name, up.to_string(), down.to_string())
+        .ok_or_else(|| AppError::NotFound(format!("migration {id} not found")))?;
+
+    Ok((StatusCode::OK, Json(updated)))
 }
 
 async fn version_route() -> impl IntoResponse {
@@ -247,5 +311,79 @@ mod tests {
             .expect("body should be readable");
         let body: Value = serde_json::from_slice(&bytes).expect("body should be json");
         assert_eq!(body["error"], "validation");
+    }
+
+    #[tokio::test]
+    async fn create_and_update_migration_workflow() {
+        let shared = state::shared();
+
+        let (status, Json(created)) = create_migration(
+            State(shared.clone()),
+            Ok(Json(CreateMigrationRequest {
+                name: "create_users".into(),
+                up: "CREATE TABLE users (id int primary key);".into(),
+                down: "DROP TABLE users;".into(),
+            })),
+        )
+        .await
+        .expect("create_migration should succeed");
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created.id, 1);
+        assert_eq!(created.name, "create_users");
+        assert_eq!(created.checksum.len(), 64);
+
+        let (update_status, Json(updated)) = update_migration(
+            State(shared.clone()),
+            Ok(Path(1)),
+            Ok(Json(UpdateMigrationRequest {
+                name: None,
+                up: "CREATE TABLE users (id int primary key, email text);".into(),
+                down: "DROP TABLE users;".into(),
+            })),
+        )
+        .await
+        .expect("update_migration should succeed without name");
+
+        assert_eq!(update_status, StatusCode::OK);
+        assert_eq!(updated.id, 1);
+        assert_eq!(updated.name, "create_users");
+        assert_eq!(updated.ordering_key, created.ordering_key);
+        assert_ne!(updated.checksum, created.checksum);
+
+        let not_found = update_migration(
+            State(shared),
+            Ok(Path(99)),
+            Ok(Json(UpdateMigrationRequest {
+                name: None,
+                up: "SELECT 1;".into(),
+                down: "SELECT 1;".into(),
+            })),
+        )
+        .await
+        .expect_err("unknown id should return NotFound");
+
+        assert_eq!(
+            not_found,
+            AppError::NotFound("migration 99 not found".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn create_migration_rejects_empty_fields() {
+        let shared = state::shared();
+
+        let err = create_migration(
+            State(shared),
+            Ok(Json(CreateMigrationRequest {
+                name: "create_users".into(),
+                up: "   ".into(),
+                down: "DROP TABLE users;".into(),
+            })),
+        )
+        .await
+        .expect_err("empty up should fail");
+
+        assert_eq!(err, AppError::Validation("up must not be empty".into()));
     }
 }
