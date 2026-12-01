@@ -12,7 +12,6 @@ pub enum AppError {
     NotFound(String),
     #[allow(dead_code)]
     Conflict(String),
-    #[allow(dead_code)]
     Unprocessable(String),
 }
 

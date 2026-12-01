@@ -7,6 +7,7 @@
 //! `--version` must also keep working. It prints one line of JSON and exits 0,
 //! before the async runtime starts.
 
+mod db;
 mod error;
 mod migration;
 mod state;
@@ -98,6 +99,7 @@ async fn create_database(
     let Json(req) = payload?;
     let name = require_non_empty(&req.name, "name")?;
     let dsn = require_non_empty(&req.dsn, "dsn")?;
+    db::validate_dsn(dsn)?;
 
     let db = state
         .lock()
@@ -276,7 +278,7 @@ mod tests {
         assert_eq!(err, AppError::Validation("name must not be empty".into()));
 
         let err = create_database(
-            State(shared),
+            State(shared.clone()),
             Ok(Json(CreateDatabaseRequest {
                 name: "dev".into(),
                 dsn: "".into(),
@@ -285,6 +287,17 @@ mod tests {
         .await
         .expect_err("empty dsn should fail");
         assert_eq!(err, AppError::Validation("dsn must not be empty".into()));
+
+        let err = create_database(
+            State(shared),
+            Ok(Json(CreateDatabaseRequest {
+                name: "dev".into(),
+                dsn: "mysql://localhost/dev".into(),
+            })),
+        )
+        .await
+        .expect_err("non-postgres dsn should fail");
+        assert!(matches!(err, AppError::Validation(_)));
     }
 
     #[tokio::test]
