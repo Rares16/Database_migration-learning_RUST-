@@ -10,6 +10,7 @@
 mod db;
 mod error;
 mod migration;
+mod runner;
 mod state;
 mod version;
 
@@ -32,6 +33,7 @@ use serde_json::json;
 
 use error::AppError;
 use migration::Migration;
+use runner::ApplyResult;
 use state::{Database, SharedState};
 
 /// The moment the process came up; `/health` reports the difference.
@@ -62,6 +64,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // ---- the common contract: four routes, identical in every project ------
     let app = Router::new()
         .route("/databases", post(create_database))
+        .route("/databases/{id}/apply", post(apply_database))
         .route("/migrations", post(create_migration))
         .route("/migrations/{id}", put(update_migration))
         .route("/version", get(version_route))
@@ -171,6 +174,31 @@ async fn update_migration(
         .ok_or_else(|| AppError::NotFound(format!("migration {id} not found")))?;
 
     Ok((StatusCode::OK, Json(updated)))
+}
+
+#[derive(Deserialize)]
+struct ApplyRequest {
+    dry_run: bool,
+}
+
+async fn apply_database(
+    State(state): State<SharedState>,
+    id: Result<Path<u64>, PathRejection>,
+    payload: Result<Json<ApplyRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApplyResult>), AppError> {
+    let Path(id) = id?;
+    let Json(req) = payload?;
+
+    let (database, migrations) = {
+        let guard = state.lock().expect("state mutex poisoned");
+        let db = guard
+            .get_database(id)
+            .ok_or_else(|| AppError::NotFound(format!("database {id} not found")))?;
+        (db, guard.migrations.clone())
+    };
+
+    let result = runner::apply_migrations(&database, &migrations, req.dry_run).await?;
+    Ok((StatusCode::OK, Json(result)))
 }
 
 async fn version_route() -> impl IntoResponse {
@@ -398,5 +426,50 @@ mod tests {
         .expect_err("empty up should fail");
 
         assert_eq!(err, AppError::Validation("up must not be empty".into()));
+    }
+
+    #[tokio::test]
+    async fn apply_database_returns_not_found_for_missing_database() {
+        let shared = state::shared();
+
+        let err = apply_database(
+            State(shared),
+            Ok(Path(42)),
+            Ok(Json(ApplyRequest { dry_run: true })),
+        )
+        .await
+        .expect_err("unknown database should fail");
+
+        assert_eq!(err, AppError::NotFound("database 42 not found".into()));
+    }
+
+    #[tokio::test]
+    async fn apply_database_returns_unprocessable_when_database_is_unreachable() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+        let port = listener
+            .local_addr()
+            .expect("local_addr should succeed")
+            .port();
+        drop(listener);
+
+        let shared = state::shared();
+        {
+            let mut guard = shared.lock().expect("state mutex poisoned");
+            guard.add_database(
+                "dev".into(),
+                format!("postgres://postgres:postgres@127.0.0.1:{port}/dev?sslmode=disable"),
+            );
+        }
+
+        let err = apply_database(
+            State(shared),
+            Ok(Path(1)),
+            Ok(Json(ApplyRequest { dry_run: false })),
+        )
+        .await
+        .expect_err("unreachable database should return unprocessable");
+
+        assert!(matches!(err, AppError::Unprocessable(_)));
     }
 }

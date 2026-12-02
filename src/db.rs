@@ -20,7 +20,6 @@ pub fn validate_dsn(dsn: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn connect(dsn: &str) -> Result<Client, AppError> {
     let (client, connection) = tokio_postgres::connect(dsn, NoTls)
         .await

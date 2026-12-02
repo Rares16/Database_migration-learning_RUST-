@@ -43,6 +43,10 @@ impl AppState {
         database
     }
 
+    pub fn get_database(&self, id: u64) -> Option<Database> {
+        self.databases.iter().find(|db| db.id == id).cloned()
+    }
+
     pub fn add_migration(&mut self, name: String, up: String, down: String) -> Migration {
         let id = self.next_migration_id;
         self.next_migration_id += 1;
