@@ -63,6 +63,12 @@ pub struct DatabaseStatus {
     pub drifted: Vec<DriftedMigration>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RollbackResult {
+    pub database_id: u64,
+    pub rolled_back: MigrationSummary,
+}
+
 impl From<&Migration> for MigrationSummary {
     fn from(m: &Migration) -> Self {
         Self {
@@ -220,6 +226,63 @@ pub async fn apply_migrations(
     })
 }
 
+pub fn select_rollback_target<'a>(
+    migrations: &'a [Migration],
+    records: &BTreeMap<u64, AppliedRecord>,
+) -> Result<&'a Migration, AppError> {
+    let latest = records
+        .values()
+        .filter(|r| r.state == "applied")
+        .max_by(|a, b| {
+            a.applied_at
+                .cmp(&b.applied_at)
+                .then_with(|| a.ordering_key.cmp(&b.ordering_key))
+                .then_with(|| a.migration_id.cmp(&b.migration_id))
+        })
+        .ok_or_else(|| AppError::Unprocessable("no applied migrations to roll back".into()))?;
+
+    migrations
+        .iter()
+        .find(|m| m.id == latest.migration_id)
+        .ok_or_else(|| AppError::NotFound(format!("migration {} not found", latest.migration_id)))
+}
+
+pub async fn rollback_last_migration(
+    database: &Database,
+    migrations: &[Migration],
+) -> Result<RollbackResult, AppError> {
+    let client = db::connect(&database.dsn).await?;
+    let records = load_applied_records(&client, false).await?;
+    let target = select_rollback_target(migrations, &records)?;
+
+    client.batch_execute(&target.down).await.map_err(|e| {
+        AppError::Unprocessable(format!(
+            "rollback of migration {} ({}) failed: {e}",
+            target.id, target.name
+        ))
+    })?;
+
+    let migration_id = i64::try_from(target.id)
+        .map_err(|_| AppError::Validation("migration id out of range".into()))?;
+    client
+        .execute(
+            "DELETE FROM _atad_migrations WHERE migration_id = $1",
+            &[&migration_id],
+        )
+        .await
+        .map_err(|e| {
+            AppError::Unprocessable(format!(
+                "failed to remove bookkeeping for migration {} ({}): {e}",
+                target.id, target.name
+            ))
+        })?;
+
+    Ok(RollbackResult {
+        database_id: database.id,
+        rolled_back: MigrationSummary::from(target),
+    })
+}
+
 async fn load_applied_records(
     client: &Client,
     create_if_missing: bool,
@@ -350,5 +413,57 @@ mod tests {
         assert_eq!(status.drifted.len(), 1);
         assert_eq!(status.drifted[0].applied_checksum, "original-sum");
         assert_eq!(status.drifted[0].current_checksum, "edited-sum");
+    }
+
+    #[test]
+    fn select_rollback_target_picks_most_recently_applied_migration() {
+        let m1 = sample_migration(1, "20261201-000001", "create_users");
+        let m2 = sample_migration(2, "20261201-000002", "create_posts");
+        let migrations = vec![m1, m2];
+
+        let t1 = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-12-02T10:01:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            1,
+            AppliedRecord {
+                migration_id: 1,
+                ordering_key: "20261201-000001".into(),
+                name: "create_users".into(),
+                checksum: "sum-1".into(),
+                state: "applied".into(),
+                applied_at: Some(t1),
+            },
+        );
+        records.insert(
+            2,
+            AppliedRecord {
+                migration_id: 2,
+                ordering_key: "20261201-000002".into(),
+                name: "create_posts".into(),
+                checksum: "sum-2".into(),
+                state: "applied".into(),
+                applied_at: Some(t2),
+            },
+        );
+
+        let target =
+            select_rollback_target(&migrations, &records).expect("rollback target should be found");
+        assert_eq!(target.id, 2);
+    }
+
+    #[test]
+    fn select_rollback_target_returns_unprocessable_when_none_applied() {
+        let migrations = vec![sample_migration(1, "20261201-000001", "create_users")];
+        let records = BTreeMap::new();
+
+        let err =
+            select_rollback_target(&migrations, &records).expect_err("empty history should fail");
+        assert!(matches!(err, AppError::Unprocessable(_)));
     }
 }

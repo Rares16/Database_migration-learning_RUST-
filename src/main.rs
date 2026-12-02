@@ -33,7 +33,7 @@ use serde_json::json;
 
 use error::AppError;
 use migration::Migration;
-use runner::{ApplyResult, DatabaseStatus};
+use runner::{ApplyResult, DatabaseStatus, RollbackResult};
 use state::{Database, SharedState};
 
 /// The moment the process came up; `/health` reports the difference.
@@ -66,6 +66,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/databases", post(create_database))
         .route("/databases/{id}/status", get(database_status))
         .route("/databases/{id}/apply", post(apply_database))
+        .route("/databases/{id}/rollback", post(rollback_database))
         .route("/migrations", post(create_migration))
         .route("/migrations/{id}", put(update_migration))
         .route("/version", get(version_route))
@@ -212,6 +213,16 @@ async fn apply_database(
     let Json(req) = payload?;
     let (database, migrations) = snapshot_database_and_migrations(&state, id)?;
     let result = runner::apply_migrations(&database, &migrations, req.dry_run).await?;
+    Ok((StatusCode::OK, Json(result)))
+}
+
+async fn rollback_database(
+    State(state): State<SharedState>,
+    id: Result<Path<u64>, PathRejection>,
+) -> Result<(StatusCode, Json<RollbackResult>), AppError> {
+    let Path(id) = id?;
+    let (database, migrations) = snapshot_database_and_migrations(&state, id)?;
+    let result = runner::rollback_last_migration(&database, &migrations).await?;
     Ok((StatusCode::OK, Json(result)))
 }
 
@@ -496,5 +507,42 @@ mod tests {
             .expect_err("unknown database should fail");
 
         assert_eq!(err, AppError::NotFound("database 99 not found".into()));
+    }
+
+    #[tokio::test]
+    async fn rollback_database_returns_not_found_for_missing_database() {
+        let shared = state::shared();
+
+        let err = rollback_database(State(shared), Ok(Path(99)))
+            .await
+            .expect_err("unknown database should fail");
+
+        assert_eq!(err, AppError::NotFound("database 99 not found".into()));
+    }
+
+    #[tokio::test]
+    async fn rollback_database_returns_unprocessable_when_database_is_unreachable() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+        let port = listener
+            .local_addr()
+            .expect("local_addr should succeed")
+            .port();
+        drop(listener);
+
+        let shared = state::shared();
+        {
+            let mut guard = shared.lock().expect("state mutex poisoned");
+            guard.add_database(
+                "dev".into(),
+                format!("postgres://postgres:postgres@127.0.0.1:{port}/dev?sslmode=disable"),
+            );
+        }
+
+        let err = rollback_database(State(shared), Ok(Path(1)))
+            .await
+            .expect_err("unreachable database should return unprocessable");
+
+        assert!(matches!(err, AppError::Unprocessable(_)));
     }
 }
