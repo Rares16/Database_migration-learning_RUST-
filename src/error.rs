@@ -10,7 +10,6 @@ use serde_json::json;
 pub enum AppError {
     Validation(String),
     NotFound(String),
-    #[allow(dead_code)]
     Conflict(String),
     Unprocessable(String),
 }

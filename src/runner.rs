@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use tokio_postgres::Client;
 
@@ -25,6 +25,44 @@ pub struct ApplyResult {
     pub pending: Vec<MigrationSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedRecord {
+    pub migration_id: u64,
+    pub ordering_key: String,
+    pub name: String,
+    pub checksum: String,
+    pub state: String,
+    pub applied_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppliedMigrationStatus {
+    pub id: u64,
+    pub ordering_key: String,
+    pub name: String,
+    pub checksum: String,
+    pub applied_checksum: String,
+    pub applied_at: Option<String>,
+    pub drifted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DriftedMigration {
+    pub id: u64,
+    pub ordering_key: String,
+    pub name: String,
+    pub applied_checksum: String,
+    pub current_checksum: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DatabaseStatus {
+    pub database_id: u64,
+    pub applied: Vec<AppliedMigrationStatus>,
+    pub pending: Vec<MigrationSummary>,
+    pub drifted: Vec<DriftedMigration>,
+}
+
 impl From<&Migration> for MigrationSummary {
     fn from(m: &Migration) -> Self {
         Self {
@@ -46,14 +84,60 @@ pub fn sort_migrations(migrations: &[Migration]) -> Vec<Migration> {
     sorted
 }
 
-pub fn plan_pending_migrations(
+pub fn evaluate_status(
+    database_id: u64,
     migrations: &[Migration],
-    applied_ids: &HashSet<u64>,
-) -> Vec<Migration> {
-    sort_migrations(migrations)
-        .into_iter()
-        .filter(|m| !applied_ids.contains(&m.id))
-        .collect()
+    records: &BTreeMap<u64, AppliedRecord>,
+) -> DatabaseStatus {
+    let sorted = sort_migrations(migrations);
+    let mut applied = Vec::new();
+    let mut pending = Vec::new();
+    let mut drifted = Vec::new();
+
+    for migration in &sorted {
+        match records.get(&migration.id) {
+            Some(record) if record.state == "applied" => {
+                let is_drifted = record.checksum != migration.checksum;
+                if is_drifted {
+                    drifted.push(DriftedMigration {
+                        id: migration.id,
+                        ordering_key: migration.ordering_key.clone(),
+                        name: migration.name.clone(),
+                        applied_checksum: record.checksum.clone(),
+                        current_checksum: migration.checksum.clone(),
+                    });
+                }
+                applied.push(AppliedMigrationStatus {
+                    id: migration.id,
+                    ordering_key: migration.ordering_key.clone(),
+                    name: migration.name.clone(),
+                    checksum: migration.checksum.clone(),
+                    applied_checksum: record.checksum.clone(),
+                    applied_at: record
+                        .applied_at
+                        .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                    drifted: is_drifted,
+                });
+            }
+            _ => pending.push(MigrationSummary::from(migration)),
+        }
+    }
+
+    DatabaseStatus {
+        database_id,
+        applied,
+        pending,
+        drifted,
+    }
+}
+
+pub async fn get_status(
+    database: &Database,
+    migrations: &[Migration],
+) -> Result<DatabaseStatus, AppError> {
+    let client = db::connect(&database.dsn).await?;
+    let records = load_applied_records(&client, false).await?;
+    Ok(evaluate_status(database.id, migrations, &records))
 }
 
 pub async fn apply_migrations(
@@ -62,18 +146,28 @@ pub async fn apply_migrations(
     dry_run: bool,
 ) -> Result<ApplyResult, AppError> {
     let client = db::connect(&database.dsn).await?;
-    let applied_ids = load_applied_ids(&client, !dry_run).await?;
-    let pending_migrations = plan_pending_migrations(migrations, &applied_ids);
+    let records = load_applied_records(&client, !dry_run).await?;
+    let status = evaluate_status(database.id, migrations, &records);
+
+    if let Some(first_drift) = status.drifted.first() {
+        return Err(AppError::Conflict(format!(
+            "migration {} ({}) has drifted since it was applied",
+            first_drift.id, first_drift.name
+        )));
+    }
+
+    let pending_ids: BTreeMap<u64, ()> = status.pending.iter().map(|m| (m.id, ())).collect();
+    let pending_migrations: Vec<Migration> = sort_migrations(migrations)
+        .into_iter()
+        .filter(|m| pending_ids.contains_key(&m.id))
+        .collect();
 
     if dry_run {
         return Ok(ApplyResult {
             database_id: database.id,
             dry_run: true,
             applied: Vec::new(),
-            pending: pending_migrations
-                .iter()
-                .map(MigrationSummary::from)
-                .collect(),
+            pending: status.pending,
         });
     }
 
@@ -126,32 +220,43 @@ pub async fn apply_migrations(
     })
 }
 
-async fn load_applied_ids(
+async fn load_applied_records(
     client: &Client,
     create_if_missing: bool,
-) -> Result<HashSet<u64>, AppError> {
+) -> Result<BTreeMap<u64, AppliedRecord>, AppError> {
     if create_if_missing {
         ensure_bookkeeping_table(client).await?;
     } else if !bookkeeping_table_exists(client).await? {
-        return Ok(HashSet::new());
+        return Ok(BTreeMap::new());
     }
 
     let rows = client
         .query(
-            "SELECT migration_id FROM _atad_migrations WHERE state = 'applied'",
+            "SELECT migration_id, ordering_key, name, checksum, state, applied_at
+             FROM _atad_migrations",
             &[],
         )
         .await
         .map_err(|e| AppError::Unprocessable(format!("failed to read bookkeeping table: {e}")))?;
 
-    let mut ids = HashSet::new();
+    let mut records = BTreeMap::new();
     for row in rows {
         let raw_id: i64 = row.get(0);
         if let Ok(id) = u64::try_from(raw_id) {
-            ids.insert(id);
+            records.insert(
+                id,
+                AppliedRecord {
+                    migration_id: id,
+                    ordering_key: row.get(1),
+                    name: row.get(2),
+                    checksum: row.get(3),
+                    state: row.get(4),
+                    applied_at: row.get(5),
+                },
+            );
         }
     }
-    Ok(ids)
+    Ok(records)
 }
 
 async fn bookkeeping_table_exists(client: &Client) -> Result<bool, AppError> {
@@ -207,16 +312,43 @@ mod tests {
     }
 
     #[test]
-    fn plan_pending_migrations_skips_applied_ids() {
-        let migrations = vec![
-            sample_migration(1, "20261201-000001", "create_users"),
-            sample_migration(2, "20261201-000002", "create_posts"),
-            sample_migration(3, "20261202-000003", "add_index"),
-        ];
-        let applied = HashSet::from([1]);
+    fn evaluate_status_reports_applied_pending_and_drift() {
+        let mut m1 = sample_migration(1, "20261201-000001", "create_users");
+        m1.checksum = "edited-sum".into();
+        let m2 = sample_migration(2, "20261201-000002", "create_posts");
+        let migrations = vec![m1, m2];
 
-        let pending = plan_pending_migrations(&migrations, &applied);
-        let ids: Vec<u64> = pending.into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![2, 3]);
+        let applied_at = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+        let mut records = BTreeMap::new();
+        records.insert(
+            1,
+            AppliedRecord {
+                migration_id: 1,
+                ordering_key: "20261201-000001".into(),
+                name: "create_users".into(),
+                checksum: "original-sum".into(),
+                state: "applied".into(),
+                applied_at: Some(applied_at),
+            },
+        );
+
+        let status = evaluate_status(1, &migrations, &records);
+
+        assert_eq!(status.applied.len(), 1);
+        assert_eq!(status.applied[0].id, 1);
+        assert!(status.applied[0].drifted);
+        assert_eq!(
+            status.applied[0].applied_at.as_deref(),
+            Some("2026-12-02T10:00:00Z")
+        );
+
+        assert_eq!(status.pending.len(), 1);
+        assert_eq!(status.pending[0].id, 2);
+
+        assert_eq!(status.drifted.len(), 1);
+        assert_eq!(status.drifted[0].applied_checksum, "original-sum");
+        assert_eq!(status.drifted[0].current_checksum, "edited-sum");
     }
 }
