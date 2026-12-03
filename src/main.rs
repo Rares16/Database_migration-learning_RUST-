@@ -11,6 +11,7 @@ mod db;
 mod error;
 mod lock;
 mod migration;
+mod recovery;
 mod runner;
 mod state;
 mod version;
