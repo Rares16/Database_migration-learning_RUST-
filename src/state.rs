@@ -35,50 +35,65 @@ impl AppState {
         }
     }
 
-    pub fn add_database(&mut self, name: String, dsn: String) -> Database {
-        let id = self.next_database_id;
+    pub fn add_database(&mut self, database_name: String, database_dsn: String) -> Database {
+        let assigned_id = self.next_database_id;
         self.next_database_id += 1;
-        let database = Database { id, name, dsn };
-        self.databases.push(database.clone());
-        database
+        let registered_database = Database {
+            id: assigned_id,
+            name: database_name,
+            dsn: database_dsn,
+        };
+        self.databases.push(registered_database.clone());
+        registered_database
     }
 
-    pub fn get_database(&self, id: u64) -> Option<Database> {
-        self.databases.iter().find(|db| db.id == id).cloned()
+    pub fn get_database(&self, database_id: u64) -> Option<Database> {
+        self.databases
+            .iter()
+            .find(|database| database.id == database_id)
+            .cloned()
     }
 
-    pub fn add_migration(&mut self, name: String, up: String, down: String) -> Migration {
-        let id = self.next_migration_id;
+    pub fn add_migration(
+        &mut self,
+        migration_name: String,
+        up_sql: String,
+        down_sql: String,
+    ) -> Migration {
+        let assigned_id = self.next_migration_id;
         self.next_migration_id += 1;
-        let ordering_key = next_ordering_key(id);
-        let checksum = compute_checksum(&up, &down);
-        let migration = Migration {
-            id,
+        let ordering_key = next_ordering_key(assigned_id);
+        let checksum = compute_checksum(&up_sql, &down_sql);
+        let created_migration = Migration {
+            id: assigned_id,
             ordering_key,
-            name,
-            up,
-            down,
+            name: migration_name,
+            up: up_sql,
+            down: down_sql,
             checksum,
         };
-        self.migrations.push(migration.clone());
-        migration
+        self.migrations.push(created_migration.clone());
+        created_migration
     }
 
     pub fn update_migration(
         &mut self,
-        id: u64,
-        name: Option<String>,
-        up: String,
-        down: String,
+        migration_id: u64,
+        optional_name: Option<String>,
+        up_sql: String,
+        down_sql: String,
     ) -> Option<Migration> {
-        let migration = self.migrations.iter_mut().find(|m| m.id == id)?;
-        if let Some(new_name) = name {
-            migration.name = new_name;
+        let stored_migration = self
+            .migrations
+            .iter_mut()
+            .find(|migration| migration.id == migration_id)?;
+        if let Some(updated_name) = optional_name {
+            stored_migration.name = updated_name;
         }
-        migration.checksum = compute_checksum(&up, &down);
-        migration.up = up;
-        migration.down = down;
-        Some(migration.clone())
+        stored_migration.checksum = compute_checksum(&up_sql, &down_sql);
+        stored_migration.up = up_sql;
+        stored_migration.down = down_sql;
+        Some(stored_migration.clone())
     }
 
     pub fn reset(&mut self) {
@@ -98,11 +113,11 @@ mod tests {
 
     #[test]
     fn new_and_default_start_ids_at_one() {
-        let state = AppState::new();
-        assert_eq!(state.next_database_id, 1);
-        assert_eq!(state.next_migration_id, 1);
-        assert!(state.databases.is_empty());
-        assert!(state.migrations.is_empty());
+        let app_state = AppState::new();
+        assert_eq!(app_state.next_database_id, 1);
+        assert_eq!(app_state.next_migration_id, 1);
+        assert!(app_state.databases.is_empty());
+        assert!(app_state.migrations.is_empty());
 
         let default_state = AppState::default();
         assert_eq!(default_state.next_database_id, 1);
@@ -113,35 +128,37 @@ mod tests {
 
     #[test]
     fn add_database_assigns_sequential_ids_and_reset_clears_them() {
-        let mut state = AppState::new();
+        let mut app_state = AppState::new();
 
-        let first = state.add_database("dev".into(), "postgres://localhost/dev".into());
-        let second = state.add_database("staging".into(), "postgres://localhost/staging".into());
+        let first_database =
+            app_state.add_database("dev".into(), "postgres://localhost/dev".into());
+        let second_database =
+            app_state.add_database("staging".into(), "postgres://localhost/staging".into());
 
-        assert_eq!(first.id, 1);
-        assert_eq!(second.id, 2);
-        assert_eq!(state.databases.len(), 2);
+        assert_eq!(first_database.id, 1);
+        assert_eq!(second_database.id, 2);
+        assert_eq!(app_state.databases.len(), 2);
 
-        state.reset();
+        app_state.reset();
 
-        assert_eq!(state.next_database_id, 1);
-        assert_eq!(state.next_migration_id, 1);
-        assert!(state.databases.is_empty());
-        assert!(state.migrations.is_empty());
+        assert_eq!(app_state.next_database_id, 1);
+        assert_eq!(app_state.next_migration_id, 1);
+        assert!(app_state.databases.is_empty());
+        assert!(app_state.migrations.is_empty());
     }
 
     #[test]
     fn add_and_update_migration_tracks_ordering_and_checksum() {
-        let mut state = AppState::new();
+        let mut app_state = AppState::new();
 
-        let created = state.add_migration(
+        let created_migration = app_state.add_migration(
             "create_users".into(),
             "CREATE TABLE users (id int primary key);".into(),
             "DROP TABLE users;".into(),
         );
-        assert_eq!(created.id, 1);
+        assert_eq!(created_migration.id, 1);
 
-        let updated = state
+        let updated_migration = app_state
             .update_migration(
                 1,
                 None,
@@ -150,13 +167,16 @@ mod tests {
             )
             .expect("migration 1 should exist");
 
-        assert_eq!(updated.id, 1);
-        assert_eq!(updated.name, "create_users");
-        assert_eq!(updated.ordering_key, created.ordering_key);
-        assert_ne!(updated.checksum, created.checksum);
+        assert_eq!(updated_migration.id, 1);
+        assert_eq!(updated_migration.name, "create_users");
+        assert_eq!(
+            updated_migration.ordering_key,
+            created_migration.ordering_key
+        );
+        assert_ne!(updated_migration.checksum, created_migration.checksum);
 
         assert!(
-            state
+            app_state
                 .update_migration(99, None, "SELECT 1;".into(), "SELECT 1;".into())
                 .is_none()
         );

@@ -75,261 +75,365 @@ pub struct RollbackResult {
 }
 
 impl From<&Migration> for MigrationSummary {
-    fn from(m: &Migration) -> Self {
+    fn from(migration: &Migration) -> Self {
         Self {
-            id: m.id,
-            ordering_key: m.ordering_key.clone(),
-            name: m.name.clone(),
-            checksum: m.checksum.clone(),
+            id: migration.id,
+            ordering_key: migration.ordering_key.clone(),
+            name: migration.name.clone(),
+            checksum: migration.checksum.clone(),
         }
     }
 }
 
 pub fn sort_migrations(migrations: &[Migration]) -> Vec<Migration> {
-    let mut sorted = migrations.to_vec();
-    sorted.sort_by(|a, b| {
-        a.ordering_key
-            .cmp(&b.ordering_key)
-            .then_with(|| a.id.cmp(&b.id))
+    let mut sorted_migrations = migrations.to_vec();
+    sorted_migrations.sort_by(|left_migration, right_migration| {
+        left_migration
+            .ordering_key
+            .cmp(&right_migration.ordering_key)
+            .then_with(|| left_migration.id.cmp(&right_migration.id))
     });
-    sorted
+    sorted_migrations
 }
 
 pub fn evaluate_status(
     database_id: u64,
     migrations: &[Migration],
-    records: &BTreeMap<u64, AppliedRecord>,
-    interrupted: &[InterruptedMigrationReport],
+    applied_records: &BTreeMap<u64, AppliedRecord>,
+    interrupted_reports: &[InterruptedMigrationReport],
 ) -> DatabaseStatus {
-    let sorted = sort_migrations(migrations);
-    let mut applied = Vec::new();
-    let mut pending = Vec::new();
-    let mut drifted = Vec::new();
-    let interrupted_map = recovery::interrupted_lookup(interrupted);
+    let sorted_migrations = sort_migrations(migrations);
+    let interrupted_map = recovery::interrupted_lookup(interrupted_reports);
+    let mut applied_list = Vec::new();
+    let mut pending_list = Vec::new();
+    let mut drifted_list = Vec::new();
 
-    for migration in &sorted {
-        match records.get(&migration.id) {
-            Some(record) if record.state == "applied" => {
-                let is_drifted = record.checksum != migration.checksum;
-                if is_drifted {
-                    drifted.push(DriftedMigration {
-                        id: migration.id,
-                        ordering_key: migration.ordering_key.clone(),
-                        name: migration.name.clone(),
-                        applied_checksum: record.checksum.clone(),
-                        current_checksum: migration.checksum.clone(),
-                    });
+    for migration in &sorted_migrations {
+        match applied_records.get(&migration.id) {
+            Some(applied_record) if applied_record.state == "applied" => {
+                if let Some(drifted_entry) = build_drifted_migration(migration, applied_record) {
+                    drifted_list.push(drifted_entry);
                 }
-                applied.push(AppliedMigrationStatus {
-                    id: migration.id,
-                    ordering_key: migration.ordering_key.clone(),
-                    name: migration.name.clone(),
-                    checksum: migration.checksum.clone(),
-                    applied_checksum: record.checksum.clone(),
-                    applied_at: record
-                        .applied_at
-                        .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true)),
-                    drifted: is_drifted,
-                });
+                applied_list.push(build_applied_status(migration, applied_record));
             }
-            _ => {
-                let is_partially_applied = interrupted_map
-                    .get(&migration.id)
-                    .is_some_and(|r| r.observed_state == ObservedState::Partial);
-                if !is_partially_applied {
-                    pending.push(MigrationSummary::from(migration));
-                }
+            _ if !is_partially_applied(&interrupted_map, migration.id) => {
+                pending_list.push(MigrationSummary::from(migration));
             }
+            _ => {}
         }
     }
 
     DatabaseStatus {
         database_id,
-        applied,
-        pending,
-        drifted,
-        interrupted: interrupted.to_vec(),
+        applied: applied_list,
+        pending: pending_list,
+        drifted: drifted_list,
+        interrupted: interrupted_reports.to_vec(),
     }
 }
 
+fn build_drifted_migration(
+    migration: &Migration,
+    applied_record: &AppliedRecord,
+) -> Option<DriftedMigration> {
+    if applied_record.checksum == migration.checksum {
+        return None;
+    }
+    Some(DriftedMigration {
+        id: migration.id,
+        ordering_key: migration.ordering_key.clone(),
+        name: migration.name.clone(),
+        applied_checksum: applied_record.checksum.clone(),
+        current_checksum: migration.checksum.clone(),
+    })
+}
+
+fn build_applied_status(
+    migration: &Migration,
+    applied_record: &AppliedRecord,
+) -> AppliedMigrationStatus {
+    AppliedMigrationStatus {
+        id: migration.id,
+        ordering_key: migration.ordering_key.clone(),
+        name: migration.name.clone(),
+        checksum: migration.checksum.clone(),
+        applied_checksum: applied_record.checksum.clone(),
+        applied_at: applied_record
+            .applied_at
+            .map(|applied_timestamp| applied_timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        drifted: applied_record.checksum != migration.checksum,
+    }
+}
+
+fn is_partially_applied(
+    interrupted_map: &BTreeMap<u64, InterruptedMigrationReport>,
+    migration_id: u64,
+) -> bool {
+    interrupted_map
+        .get(&migration_id)
+        .is_some_and(|report| report.observed_state == ObservedState::Partial)
+}
+
 pub async fn get_status(
-    database: &Database,
+    target_database: &Database,
     migrations: &[Migration],
 ) -> Result<DatabaseStatus, AppError> {
-    let client = db::connect(&database.dsn).await?;
-    let mut records = load_applied_records(&client, false).await?;
-    let interrupted = reconcile_interrupted(&client, migrations, &mut records, true).await?;
+    let postgres_client = db::connect(&target_database.dsn).await?;
+    let mut applied_records = load_applied_records(&postgres_client, false).await?;
+    let interrupted_reports =
+        reconcile_interrupted(&postgres_client, migrations, &mut applied_records, true).await?;
+
     Ok(evaluate_status(
-        database.id,
+        target_database.id,
         migrations,
-        &records,
-        &interrupted,
+        &applied_records,
+        &interrupted_reports,
     ))
 }
 
-fn ensure_no_drift(status: &DatabaseStatus) -> Result<(), AppError> {
-    if let Some(first_drift) = status.drifted.first() {
+fn ensure_no_drift(database_status: &DatabaseStatus) -> Result<(), AppError> {
+    if let Some(drifted_migration) = database_status.drifted.first() {
         return Err(AppError::Conflict(format!(
             "migration {} ({}) has drifted since it was applied",
-            first_drift.id, first_drift.name
+            drifted_migration.id, drifted_migration.name
         )));
     }
     Ok(())
 }
 
 fn ensure_no_interrupted_partial(
-    interrupted: &[InterruptedMigrationReport],
+    interrupted_reports: &[InterruptedMigrationReport],
 ) -> Result<(), AppError> {
-    if let Some(partial) = interrupted
+    if let Some(partial_report) = interrupted_reports
         .iter()
-        .find(|r| r.observed_state == ObservedState::Partial)
+        .find(|report| report.observed_state == ObservedState::Partial)
     {
-        return Err(AppError::Conflict(partial.message.clone()));
+        return Err(AppError::Conflict(partial_report.message.clone()));
     }
     Ok(())
 }
 
 pub async fn apply_migrations(
-    database: &Database,
+    target_database: &Database,
     migrations: &[Migration],
     dry_run: bool,
 ) -> Result<ApplyResult, AppError> {
-    let client = db::connect(&database.dsn).await?;
+    let postgres_client = db::connect(&target_database.dsn).await?;
 
     if dry_run {
-        let mut records = load_applied_records(&client, false).await?;
-        let interrupted = reconcile_interrupted(&client, migrations, &mut records, false).await?;
-        ensure_no_interrupted_partial(&interrupted)?;
-        let status = evaluate_status(database.id, migrations, &records, &interrupted);
-        ensure_no_drift(&status)?;
-
-        return Ok(ApplyResult {
-            database_id: database.id,
-            dry_run: true,
-            applied: Vec::new(),
-            pending: status.pending,
-        });
+        return preview_apply(&postgres_client, target_database, migrations).await;
     }
 
-    let owner_token = lock::acquire(&client).await?;
-    let outcome = apply_locked(&client, database, migrations, &owner_token).await;
-    let _ = lock::release(&client, &owner_token).await;
-    outcome
+    let owner_token = lock::acquire(&postgres_client).await?;
+    let apply_outcome =
+        apply_locked(&postgres_client, target_database, migrations, &owner_token).await;
+    let _ = lock::release(&postgres_client, &owner_token).await;
+    apply_outcome
+}
+
+async fn preview_apply(
+    postgres_client: &Client,
+    target_database: &Database,
+    migrations: &[Migration],
+) -> Result<ApplyResult, AppError> {
+    let mut applied_records = load_applied_records(postgres_client, false).await?;
+    let interrupted_reports =
+        reconcile_interrupted(postgres_client, migrations, &mut applied_records, false).await?;
+    ensure_no_interrupted_partial(&interrupted_reports)?;
+    let database_status = evaluate_status(
+        target_database.id,
+        migrations,
+        &applied_records,
+        &interrupted_reports,
+    );
+    ensure_no_drift(&database_status)?;
+
+    Ok(ApplyResult {
+        database_id: target_database.id,
+        dry_run: true,
+        applied: Vec::new(),
+        pending: database_status.pending,
+    })
 }
 
 async fn apply_locked(
-    client: &Client,
-    database: &Database,
+    postgres_client: &Client,
+    target_database: &Database,
     migrations: &[Migration],
     owner_token: &str,
 ) -> Result<ApplyResult, AppError> {
-    let mut records = load_applied_records(client, true).await?;
-    let interrupted = reconcile_interrupted(client, migrations, &mut records, true).await?;
-    ensure_no_interrupted_partial(&interrupted)?;
-    let status = evaluate_status(database.id, migrations, &records, &interrupted);
-    ensure_no_drift(&status)?;
+    let mut applied_records = load_applied_records(postgres_client, true).await?;
+    let interrupted_reports =
+        reconcile_interrupted(postgres_client, migrations, &mut applied_records, true).await?;
+    ensure_no_interrupted_partial(&interrupted_reports)?;
+    let database_status = evaluate_status(
+        target_database.id,
+        migrations,
+        &applied_records,
+        &interrupted_reports,
+    );
+    ensure_no_drift(&database_status)?;
 
-    let pending_ids: BTreeMap<u64, ()> = status.pending.iter().map(|m| (m.id, ())).collect();
-    let pending_migrations: Vec<Migration> = sort_migrations(migrations)
-        .into_iter()
-        .filter(|m| pending_ids.contains_key(&m.id))
-        .collect();
+    let pending_migrations = collect_pending_migrations(migrations, &database_status.pending);
+    let mut applied_summaries = Vec::new();
 
-    let mut applied = Vec::new();
-    for migration in &pending_migrations {
-        lock::refresh(client, owner_token).await?;
-
-        upsert_migration_record(client, migration, "applying", None).await?;
-
-        client.batch_execute(&migration.up).await.map_err(|e| {
-            AppError::Unprocessable(format!(
-                "migration {} ({}) failed: {e}",
-                migration.id, migration.name
-            ))
-        })?;
-
-        let now = Utc::now();
-        upsert_migration_record(client, migration, "applied", Some(now)).await?;
-
-        applied.push(MigrationSummary::from(migration));
+    for pending_migration in &pending_migrations {
+        let applied_summary =
+            execute_single_migration(postgres_client, pending_migration, owner_token).await?;
+        applied_summaries.push(applied_summary);
     }
 
     Ok(ApplyResult {
-        database_id: database.id,
+        database_id: target_database.id,
         dry_run: false,
-        applied,
+        applied: applied_summaries,
         pending: Vec::new(),
     })
 }
 
-async fn reconcile_interrupted(
-    client: &Client,
+fn collect_pending_migrations(
     migrations: &[Migration],
-    records: &mut BTreeMap<u64, AppliedRecord>,
+    pending_summaries: &[MigrationSummary],
+) -> Vec<Migration> {
+    let pending_ids: BTreeMap<u64, ()> = pending_summaries
+        .iter()
+        .map(|summary| (summary.id, ()))
+        .collect();
+    sort_migrations(migrations)
+        .into_iter()
+        .filter(|migration| pending_ids.contains_key(&migration.id))
+        .collect()
+}
+
+async fn execute_single_migration(
+    postgres_client: &Client,
+    pending_migration: &Migration,
+    owner_token: &str,
+) -> Result<MigrationSummary, AppError> {
+    lock::refresh(postgres_client, owner_token).await?;
+    upsert_migration_record(postgres_client, pending_migration, "applying", None).await?;
+
+    postgres_client
+        .batch_execute(&pending_migration.up)
+        .await
+        .map_err(|sql_error| {
+            AppError::Unprocessable(format!(
+                "migration {} ({}) failed: {sql_error}",
+                pending_migration.id, pending_migration.name
+            ))
+        })?;
+
+    upsert_migration_record(
+        postgres_client,
+        pending_migration,
+        "applied",
+        Some(Utc::now()),
+    )
+    .await?;
+
+    Ok(MigrationSummary::from(pending_migration))
+}
+
+async fn reconcile_interrupted(
+    postgres_client: &Client,
+    migrations: &[Migration],
+    applied_records: &mut BTreeMap<u64, AppliedRecord>,
     repair_bookkeeping: bool,
 ) -> Result<Vec<InterruptedMigrationReport>, AppError> {
-    let applying_ids: Vec<u64> = records
+    let applying_ids: Vec<u64> = applied_records
         .values()
-        .filter(|r| r.state == "applying")
-        .map(|r| r.migration_id)
+        .filter(|applied_record| applied_record.state == "applying")
+        .map(|applied_record| applied_record.migration_id)
         .collect();
 
     if applying_ids.is_empty() {
         return Ok(Vec::new());
     }
 
-    let schema = inspect_database_schema(client).await?;
-    let mut reports = Vec::new();
+    let observed_schema = inspect_database_schema(postgres_client).await?;
+    let mut interrupted_reports = Vec::new();
 
-    for id in applying_ids {
-        let Some(migration) = migrations.iter().find(|m| m.id == id) else {
+    for migration_id in applying_ids {
+        let Some(migration) = migrations
+            .iter()
+            .find(|candidate| candidate.id == migration_id)
+        else {
             continue;
         };
-        let mut report = assess_interrupted(migration, "applying", &schema);
-        if report.observed_state == ObservedState::Applied
-            && let Some(record) = records.get_mut(&id)
+
+        let mut interrupted_report = assess_interrupted(migration, "applying", &observed_schema);
+        if interrupted_report.observed_state == ObservedState::Applied
+            && let Some(applied_record) = applied_records.get_mut(&migration_id)
         {
-            let now = Utc::now();
-            if repair_bookkeeping {
-                upsert_migration_record_with_checksum(
-                    client,
-                    migration,
-                    &record.checksum,
-                    "applied",
-                    Some(now),
-                )
-                .await?;
-                report.repaired = true;
-            }
-            record.state = "applied".into();
-            record.applied_at = Some(now);
+            repair_interrupted_record(
+                postgres_client,
+                migration,
+                applied_record,
+                &mut interrupted_report,
+                repair_bookkeeping,
+            )
+            .await?;
         }
-        reports.push(report);
+        interrupted_reports.push(interrupted_report);
     }
 
-    Ok(reports)
+    Ok(interrupted_reports)
+}
+
+async fn repair_interrupted_record(
+    postgres_client: &Client,
+    migration: &Migration,
+    applied_record: &mut AppliedRecord,
+    interrupted_report: &mut InterruptedMigrationReport,
+    repair_bookkeeping: bool,
+) -> Result<(), AppError> {
+    let repaired_time = Utc::now();
+    if repair_bookkeeping {
+        upsert_migration_record_with_checksum(
+            postgres_client,
+            migration,
+            &applied_record.checksum,
+            "applied",
+            Some(repaired_time),
+        )
+        .await?;
+        interrupted_report.repaired = true;
+    }
+    applied_record.state = "applied".into();
+    applied_record.applied_at = Some(repaired_time);
+    Ok(())
+}
+
+fn to_postgres_id(migration_id: u64) -> Result<i64, AppError> {
+    i64::try_from(migration_id)
+        .map_err(|_| AppError::Validation("migration id out of range".into()))
 }
 
 async fn upsert_migration_record(
-    client: &Client,
+    postgres_client: &Client,
     migration: &Migration,
-    state: &str,
+    record_state: &str,
     applied_at: Option<DateTime<Utc>>,
 ) -> Result<(), AppError> {
-    upsert_migration_record_with_checksum(client, migration, &migration.checksum, state, applied_at)
-        .await
+    upsert_migration_record_with_checksum(
+        postgres_client,
+        migration,
+        &migration.checksum,
+        record_state,
+        applied_at,
+    )
+    .await
 }
 
 async fn upsert_migration_record_with_checksum(
-    client: &Client,
+    postgres_client: &Client,
     migration: &Migration,
-    checksum: &str,
-    state: &str,
+    stored_checksum: &str,
+    record_state: &str,
     applied_at: Option<DateTime<Utc>>,
 ) -> Result<(), AppError> {
-    let migration_id = i64::try_from(migration.id)
-        .map_err(|_| AppError::Validation("migration id out of range".into()))?;
-    client
+    let pg_migration_id = to_postgres_id(migration.id)?;
+    postgres_client
         .execute(
             "INSERT INTO _atad_migrations (migration_id, ordering_key, name, checksum, state, applied_at)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -340,18 +444,18 @@ async fn upsert_migration_record_with_checksum(
                 state = EXCLUDED.state,
                 applied_at = EXCLUDED.applied_at",
             &[
-                &migration_id,
+                &pg_migration_id,
                 &migration.ordering_key,
                 &migration.name,
-                &checksum,
-                &state,
+                &stored_checksum,
+                &record_state,
                 &applied_at,
             ],
         )
         .await
-        .map_err(|e| {
+        .map_err(|bookkeeping_error| {
             AppError::Unprocessable(format!(
-                "failed to record migration {} ({}): {e}",
+                "failed to record migration {} ({}): {bookkeeping_error}",
                 migration.id, migration.name
             ))
         })?;
@@ -360,121 +464,133 @@ async fn upsert_migration_record_with_checksum(
 
 pub fn select_rollback_target<'a>(
     migrations: &'a [Migration],
-    records: &BTreeMap<u64, AppliedRecord>,
+    applied_records: &BTreeMap<u64, AppliedRecord>,
 ) -> Result<&'a Migration, AppError> {
-    let latest = records
+    let latest_record = applied_records
         .values()
-        .filter(|r| r.state == "applied")
-        .max_by(|a, b| {
-            a.applied_at
-                .cmp(&b.applied_at)
-                .then_with(|| a.ordering_key.cmp(&b.ordering_key))
-                .then_with(|| a.migration_id.cmp(&b.migration_id))
+        .filter(|applied_record| applied_record.state == "applied")
+        .max_by(|left_record, right_record| {
+            left_record
+                .applied_at
+                .cmp(&right_record.applied_at)
+                .then_with(|| left_record.ordering_key.cmp(&right_record.ordering_key))
+                .then_with(|| left_record.migration_id.cmp(&right_record.migration_id))
         })
         .ok_or_else(|| AppError::Unprocessable("no applied migrations to roll back".into()))?;
 
     migrations
         .iter()
-        .find(|m| m.id == latest.migration_id)
-        .ok_or_else(|| AppError::NotFound(format!("migration {} not found", latest.migration_id)))
+        .find(|migration| migration.id == latest_record.migration_id)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "migration {} not found",
+                latest_record.migration_id
+            ))
+        })
 }
 
 pub async fn rollback_last_migration(
-    database: &Database,
+    target_database: &Database,
     migrations: &[Migration],
 ) -> Result<RollbackResult, AppError> {
-    let client = db::connect(&database.dsn).await?;
-    let owner_token = lock::acquire(&client).await?;
-    let outcome = rollback_locked(&client, database, migrations).await;
-    let _ = lock::release(&client, &owner_token).await;
-    outcome
+    let postgres_client = db::connect(&target_database.dsn).await?;
+    let owner_token = lock::acquire(&postgres_client).await?;
+    let rollback_outcome = rollback_locked(&postgres_client, target_database, migrations).await;
+    let _ = lock::release(&postgres_client, &owner_token).await;
+    rollback_outcome
 }
 
 async fn rollback_locked(
-    client: &Client,
-    database: &Database,
+    postgres_client: &Client,
+    target_database: &Database,
     migrations: &[Migration],
 ) -> Result<RollbackResult, AppError> {
-    let records = load_applied_records(client, false).await?;
-    let target = select_rollback_target(migrations, &records)?;
+    let applied_records = load_applied_records(postgres_client, false).await?;
+    let rollback_target = select_rollback_target(migrations, &applied_records)?;
 
-    client.batch_execute(&target.down).await.map_err(|e| {
-        AppError::Unprocessable(format!(
-            "rollback of migration {} ({}) failed: {e}",
-            target.id, target.name
-        ))
-    })?;
+    postgres_client
+        .batch_execute(&rollback_target.down)
+        .await
+        .map_err(|sql_error| {
+            AppError::Unprocessable(format!(
+                "rollback of migration {} ({}) failed: {sql_error}",
+                rollback_target.id, rollback_target.name
+            ))
+        })?;
 
-    let migration_id = i64::try_from(target.id)
-        .map_err(|_| AppError::Validation("migration id out of range".into()))?;
-    client
+    let pg_migration_id = to_postgres_id(rollback_target.id)?;
+    postgres_client
         .execute(
             "DELETE FROM _atad_migrations WHERE migration_id = $1",
-            &[&migration_id],
+            &[&pg_migration_id],
         )
         .await
-        .map_err(|e| {
+        .map_err(|bookkeeping_error| {
             AppError::Unprocessable(format!(
-                "failed to remove bookkeeping for migration {} ({}): {e}",
-                target.id, target.name
+                "failed to remove bookkeeping for migration {} ({}): {bookkeeping_error}",
+                rollback_target.id, rollback_target.name
             ))
         })?;
 
     Ok(RollbackResult {
-        database_id: database.id,
-        rolled_back: MigrationSummary::from(target),
+        database_id: target_database.id,
+        rolled_back: MigrationSummary::from(rollback_target),
     })
 }
 
 async fn load_applied_records(
-    client: &Client,
+    postgres_client: &Client,
     create_if_missing: bool,
 ) -> Result<BTreeMap<u64, AppliedRecord>, AppError> {
     if create_if_missing {
-        ensure_bookkeeping_table(client).await?;
-    } else if !bookkeeping_table_exists(client).await? {
+        ensure_bookkeeping_table(postgres_client).await?;
+    } else if !bookkeeping_table_exists(postgres_client).await? {
         return Ok(BTreeMap::new());
     }
 
-    let rows = client
+    let bookkeeping_rows = postgres_client
         .query(
             "SELECT migration_id, ordering_key, name, checksum, state, applied_at
              FROM _atad_migrations",
             &[],
         )
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to read bookkeeping table: {e}")))?;
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to read bookkeeping table: {query_error}"))
+        })?;
 
-    let mut records = BTreeMap::new();
-    for row in rows {
-        let raw_id: i64 = row.get(0);
-        if let Ok(id) = u64::try_from(raw_id) {
-            records.insert(
-                id,
+    let mut applied_records = BTreeMap::new();
+    for bookkeeping_row in bookkeeping_rows {
+        let raw_migration_id: i64 = bookkeeping_row.get(0);
+        if let Ok(migration_id) = u64::try_from(raw_migration_id) {
+            applied_records.insert(
+                migration_id,
                 AppliedRecord {
-                    migration_id: id,
-                    ordering_key: row.get(1),
-                    name: row.get(2),
-                    checksum: row.get(3),
-                    state: row.get(4),
-                    applied_at: row.get(5),
+                    migration_id,
+                    ordering_key: bookkeeping_row.get(1),
+                    name: bookkeeping_row.get(2),
+                    checksum: bookkeeping_row.get(3),
+                    state: bookkeeping_row.get(4),
+                    applied_at: bookkeeping_row.get(5),
                 },
             );
         }
     }
-    Ok(records)
+    Ok(applied_records)
 }
 
-async fn bookkeeping_table_exists(client: &Client) -> Result<bool, AppError> {
-    let row = client
+async fn bookkeeping_table_exists(postgres_client: &Client) -> Result<bool, AppError> {
+    let exists_row = postgres_client
         .query_one("SELECT to_regclass('_atad_migrations') IS NOT NULL", &[])
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to inspect database schema: {e}")))?;
-    Ok(row.get(0))
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect database schema: {query_error}"))
+        })?;
+    Ok(exists_row.get(0))
 }
 
-async fn ensure_bookkeeping_table(client: &Client) -> Result<(), AppError> {
-    client
+async fn ensure_bookkeeping_table(postgres_client: &Client) -> Result<(), AppError> {
+    postgres_client
         .batch_execute(
             "CREATE TABLE IF NOT EXISTS _atad_migrations (
                 migration_id BIGINT PRIMARY KEY,
@@ -486,49 +602,56 @@ async fn ensure_bookkeeping_table(client: &Client) -> Result<(), AppError> {
             )",
         )
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to prepare bookkeeping table: {e}")))
+        .map_err(|schema_error| {
+            AppError::Unprocessable(format!(
+                "failed to prepare bookkeeping table: {schema_error}"
+            ))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_migration(id: u64, ordering_key: &str, name: &str) -> Migration {
+    fn sample_migration(migration_id: u64, ordering_key: &str, name: &str) -> Migration {
         Migration {
-            id,
+            id: migration_id,
             ordering_key: ordering_key.into(),
             name: name.into(),
             up: "SELECT 1;".into(),
             down: "SELECT 1;".into(),
-            checksum: format!("sum-{id}"),
+            checksum: format!("sum-{migration_id}"),
         }
     }
 
     #[test]
     fn sort_migrations_orders_by_key_then_ascending_id() {
-        let input = vec![
+        let unsorted_migrations = vec![
             sample_migration(3, "20261202-000001", "third"),
             sample_migration(2, "20261202-000001", "tie_second"),
             sample_migration(1, "20261201-000001", "first"),
         ];
 
-        let sorted = sort_migrations(&input);
-        let ids: Vec<u64> = sorted.into_iter().map(|m| m.id).collect();
-        assert_eq!(ids, vec![1, 2, 3]);
+        let sorted_migrations = sort_migrations(&unsorted_migrations);
+        let ordered_ids: Vec<u64> = sorted_migrations
+            .into_iter()
+            .map(|migration| migration.id)
+            .collect();
+        assert_eq!(ordered_ids, vec![1, 2, 3]);
     }
 
     #[test]
     fn evaluate_status_reports_applied_pending_and_drift() {
-        let mut m1 = sample_migration(1, "20261201-000001", "create_users");
-        m1.checksum = "edited-sum".into();
-        let m2 = sample_migration(2, "20261201-000002", "create_posts");
-        let migrations = vec![m1, m2];
+        let mut first_migration = sample_migration(1, "20261201-000001", "create_users");
+        first_migration.checksum = "edited-sum".into();
+        let second_migration = sample_migration(2, "20261201-000002", "create_posts");
+        let migrations = vec![first_migration, second_migration];
 
         let applied_at = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
             .expect("valid timestamp")
             .with_timezone(&Utc);
-        let mut records = BTreeMap::new();
-        records.insert(
+        let mut applied_records = BTreeMap::new();
+        applied_records.insert(
             1,
             AppliedRecord {
                 migration_id: 1,
@@ -540,39 +663,39 @@ mod tests {
             },
         );
 
-        let status = evaluate_status(1, &migrations, &records, &[]);
+        let database_status = evaluate_status(1, &migrations, &applied_records, &[]);
 
-        assert_eq!(status.applied.len(), 1);
-        assert_eq!(status.applied[0].id, 1);
-        assert!(status.applied[0].drifted);
+        assert_eq!(database_status.applied.len(), 1);
+        assert_eq!(database_status.applied[0].id, 1);
+        assert!(database_status.applied[0].drifted);
         assert_eq!(
-            status.applied[0].applied_at.as_deref(),
+            database_status.applied[0].applied_at.as_deref(),
             Some("2026-12-02T10:00:00Z")
         );
 
-        assert_eq!(status.pending.len(), 1);
-        assert_eq!(status.pending[0].id, 2);
+        assert_eq!(database_status.pending.len(), 1);
+        assert_eq!(database_status.pending[0].id, 2);
 
-        assert_eq!(status.drifted.len(), 1);
-        assert_eq!(status.drifted[0].applied_checksum, "original-sum");
-        assert_eq!(status.drifted[0].current_checksum, "edited-sum");
+        assert_eq!(database_status.drifted.len(), 1);
+        assert_eq!(database_status.drifted[0].applied_checksum, "original-sum");
+        assert_eq!(database_status.drifted[0].current_checksum, "edited-sum");
     }
 
     #[test]
     fn select_rollback_target_picks_most_recently_applied_migration() {
-        let m1 = sample_migration(1, "20261201-000001", "create_users");
-        let m2 = sample_migration(2, "20261201-000002", "create_posts");
-        let migrations = vec![m1, m2];
+        let first_migration = sample_migration(1, "20261201-000001", "create_users");
+        let second_migration = sample_migration(2, "20261201-000002", "create_posts");
+        let migrations = vec![first_migration, second_migration];
 
-        let t1 = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
+        let first_timestamp = DateTime::parse_from_rfc3339("2026-12-02T10:00:00Z")
             .expect("valid timestamp")
             .with_timezone(&Utc);
-        let t2 = DateTime::parse_from_rfc3339("2026-12-02T10:01:00Z")
+        let second_timestamp = DateTime::parse_from_rfc3339("2026-12-02T10:01:00Z")
             .expect("valid timestamp")
             .with_timezone(&Utc);
 
-        let mut records = BTreeMap::new();
-        records.insert(
+        let mut applied_records = BTreeMap::new();
+        applied_records.insert(
             1,
             AppliedRecord {
                 migration_id: 1,
@@ -580,10 +703,10 @@ mod tests {
                 name: "create_users".into(),
                 checksum: "sum-1".into(),
                 state: "applied".into(),
-                applied_at: Some(t1),
+                applied_at: Some(first_timestamp),
             },
         );
-        records.insert(
+        applied_records.insert(
             2,
             AppliedRecord {
                 migration_id: 2,
@@ -591,22 +714,22 @@ mod tests {
                 name: "create_posts".into(),
                 checksum: "sum-2".into(),
                 state: "applied".into(),
-                applied_at: Some(t2),
+                applied_at: Some(second_timestamp),
             },
         );
 
-        let target =
-            select_rollback_target(&migrations, &records).expect("rollback target should be found");
-        assert_eq!(target.id, 2);
+        let rollback_target = select_rollback_target(&migrations, &applied_records)
+            .expect("rollback target should be found");
+        assert_eq!(rollback_target.id, 2);
     }
 
     #[test]
     fn select_rollback_target_returns_unprocessable_when_none_applied() {
         let migrations = vec![sample_migration(1, "20261201-000001", "create_users")];
-        let records = BTreeMap::new();
+        let applied_records = BTreeMap::new();
 
-        let err =
-            select_rollback_target(&migrations, &records).expect_err("empty history should fail");
-        assert!(matches!(err, AppError::Unprocessable(_)));
+        let rollback_error = select_rollback_target(&migrations, &applied_records)
+            .expect_err("empty history should fail");
+        assert!(matches!(rollback_error, AppError::Unprocessable(_)));
     }
 }

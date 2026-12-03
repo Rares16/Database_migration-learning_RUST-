@@ -16,9 +16,9 @@ pub enum ExpectedObject {
 impl ExpectedObject {
     pub fn label(&self) -> String {
         match self {
-            Self::Table(name) => format!("table {name}"),
+            Self::Table(table_name) => format!("table {table_name}"),
             Self::Column { table, column } => format!("column {table}.{column}"),
-            Self::Index(name) => format!("index {name}"),
+            Self::Index(index_name) => format!("index {index_name}"),
         }
     }
 }
@@ -31,13 +31,13 @@ pub struct ObservedSchema {
 }
 
 impl ObservedSchema {
-    pub fn contains(&self, obj: &ExpectedObject) -> bool {
-        match obj {
-            ExpectedObject::Table(name) => self.tables.contains(name),
+    pub fn contains(&self, expected_object: &ExpectedObject) -> bool {
+        match expected_object {
+            ExpectedObject::Table(table_name) => self.tables.contains(table_name),
             ExpectedObject::Column { table, column } => {
                 self.columns.contains(&(table.clone(), column.clone()))
             }
-            ExpectedObject::Index(name) => self.indexes.contains(name),
+            ExpectedObject::Index(index_name) => self.indexes.contains(index_name),
         }
     }
 }
@@ -63,152 +63,173 @@ pub struct InterruptedMigrationReport {
     pub message: String,
 }
 
-pub fn extract_expected_objects(sql: &str) -> Vec<ExpectedObject> {
-    let mut objects = Vec::new();
-    for statement in sql.split(';') {
-        if let Some(obj) = parse_statement(statement)
-            && !objects.contains(&obj)
+type StatementParser = fn(&[&str], &[String]) -> Option<ExpectedObject>;
+
+const DDL_PARSERS: &[StatementParser] = &[
+    parse_create_table,
+    parse_create_index,
+    parse_alter_table_add_column,
+];
+
+pub fn extract_expected_objects(up_sql: &str) -> Vec<ExpectedObject> {
+    let mut expected_objects = Vec::new();
+    for sql_statement in up_sql.split(';') {
+        if let Some(parsed_object) = parse_statement(sql_statement)
+            && !expected_objects.contains(&parsed_object)
         {
-            objects.push(obj);
+            expected_objects.push(parsed_object);
         }
     }
-    objects
+    expected_objects
 }
 
-fn parse_statement(statement: &str) -> Option<ExpectedObject> {
-    let tokens: Vec<&str> = statement.split_whitespace().collect();
-    let upper: Vec<String> = tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
-
-    if upper.is_empty() {
+fn parse_statement(sql_statement: &str) -> Option<ExpectedObject> {
+    let raw_tokens: Vec<&str> = sql_statement.split_whitespace().collect();
+    if raw_tokens.is_empty() {
         return None;
     }
 
-    if upper[0] == "CREATE" {
-        let mut idx = 1;
-        if upper.get(idx).map(String::as_str) == Some("TEMP")
-            || upper.get(idx).map(String::as_str) == Some("TEMPORARY")
-        {
-            idx += 1;
-        }
-        if upper.get(idx).map(String::as_str) == Some("TABLE") {
-            idx += 1;
-            if upper.get(idx..idx + 3) == Some(&["IF".into(), "NOT".into(), "EXISTS".into()][..]) {
-                idx += 3;
-            }
-            let raw_name = tokens.get(idx)?;
-            return Some(ExpectedObject::Table(normalize_ident(raw_name)));
-        }
+    let uppercase_tokens: Vec<String> = raw_tokens
+        .iter()
+        .map(|token| token.to_ascii_uppercase())
+        .collect();
 
-        idx = 1;
-        if upper.get(idx).map(String::as_str) == Some("UNIQUE") {
-            idx += 1;
-        }
-        if upper.get(idx).map(String::as_str) == Some("INDEX") {
-            idx += 1;
-            if upper.get(idx).map(String::as_str) == Some("CONCURRENTLY") {
-                idx += 1;
-            }
-            if upper.get(idx..idx + 3) == Some(&["IF".into(), "NOT".into(), "EXISTS".into()][..]) {
-                idx += 3;
-            }
-            let raw_name = tokens.get(idx)?;
-            return Some(ExpectedObject::Index(normalize_ident(raw_name)));
-        }
-    }
-
-    if upper.get(0..2) == Some(&["ALTER".into(), "TABLE".into()][..]) {
-        let mut idx = 2;
-        if upper.get(idx..idx + 2) == Some(&["IF".into(), "EXISTS".into()][..]) {
-            idx += 2;
-        }
-        let table_raw = tokens.get(idx)?;
-        idx += 1;
-        if upper.get(idx).map(String::as_str) == Some("ADD") {
-            idx += 1;
-            if upper.get(idx).map(String::as_str) == Some("COLUMN") {
-                idx += 1;
-            }
-            if upper.get(idx..idx + 3) == Some(&["IF".into(), "NOT".into(), "EXISTS".into()][..]) {
-                idx += 3;
-            }
-            let col_raw = tokens.get(idx)?;
-            return Some(ExpectedObject::Column {
-                table: normalize_ident(table_raw),
-                column: normalize_ident(col_raw),
-            });
+    for parser_fn in DDL_PARSERS {
+        if let Some(parsed_object) = parser_fn(&raw_tokens, &uppercase_tokens) {
+            return Some(parsed_object);
         }
     }
 
     None
 }
 
-fn normalize_ident(raw: &str) -> String {
-    let trimmed = raw
+fn token_equals(uppercase_tokens: &[String], index: usize, keyword: &str) -> bool {
+    uppercase_tokens.get(index).map(String::as_str) == Some(keyword)
+}
+
+fn skip_if_not_exists(uppercase_tokens: &[String], index: usize) -> usize {
+    if token_equals(uppercase_tokens, index, "IF")
+        && token_equals(uppercase_tokens, index + 1, "NOT")
+        && token_equals(uppercase_tokens, index + 2, "EXISTS")
+    {
+        return index + 3;
+    }
+    index
+}
+
+fn skip_if_exists(uppercase_tokens: &[String], index: usize) -> usize {
+    if token_equals(uppercase_tokens, index, "IF")
+        && token_equals(uppercase_tokens, index + 1, "EXISTS")
+    {
+        return index + 2;
+    }
+    index
+}
+
+fn parse_create_table(raw_tokens: &[&str], uppercase_tokens: &[String]) -> Option<ExpectedObject> {
+    if !token_equals(uppercase_tokens, 0, "CREATE") {
+        return None;
+    }
+
+    let mut token_index = 1;
+    if token_equals(uppercase_tokens, token_index, "TEMP")
+        || token_equals(uppercase_tokens, token_index, "TEMPORARY")
+    {
+        token_index += 1;
+    }
+    if !token_equals(uppercase_tokens, token_index, "TABLE") {
+        return None;
+    }
+
+    token_index = skip_if_not_exists(uppercase_tokens, token_index + 1);
+    let table_token = raw_tokens.get(token_index)?;
+    Some(ExpectedObject::Table(normalize_ident(table_token)))
+}
+
+fn parse_create_index(raw_tokens: &[&str], uppercase_tokens: &[String]) -> Option<ExpectedObject> {
+    if !token_equals(uppercase_tokens, 0, "CREATE") {
+        return None;
+    }
+
+    let mut token_index = 1;
+    if token_equals(uppercase_tokens, token_index, "UNIQUE") {
+        token_index += 1;
+    }
+    if !token_equals(uppercase_tokens, token_index, "INDEX") {
+        return None;
+    }
+
+    token_index += 1;
+    if token_equals(uppercase_tokens, token_index, "CONCURRENTLY") {
+        token_index += 1;
+    }
+    token_index = skip_if_not_exists(uppercase_tokens, token_index);
+
+    let index_token = raw_tokens.get(token_index)?;
+    Some(ExpectedObject::Index(normalize_ident(index_token)))
+}
+
+fn parse_alter_table_add_column(
+    raw_tokens: &[&str],
+    uppercase_tokens: &[String],
+) -> Option<ExpectedObject> {
+    if !token_equals(uppercase_tokens, 0, "ALTER") || !token_equals(uppercase_tokens, 1, "TABLE") {
+        return None;
+    }
+
+    let mut token_index = skip_if_exists(uppercase_tokens, 2);
+    let table_token = raw_tokens.get(token_index)?;
+    token_index += 1;
+
+    if !token_equals(uppercase_tokens, token_index, "ADD") {
+        return None;
+    }
+    token_index += 1;
+    if token_equals(uppercase_tokens, token_index, "COLUMN") {
+        token_index += 1;
+    }
+    token_index = skip_if_not_exists(uppercase_tokens, token_index);
+
+    let column_token = raw_tokens.get(token_index)?;
+    Some(ExpectedObject::Column {
+        table: normalize_ident(table_token),
+        column: normalize_ident(column_token),
+    })
+}
+
+fn normalize_ident(raw_identifier: &str) -> String {
+    let without_paren = raw_identifier
         .split('(')
         .next()
         .unwrap_or("")
         .trim_end_matches([',', ';']);
-    let last_segment = trimmed.rsplit('.').next().unwrap_or(trimmed);
-    last_segment.trim_matches('"').to_ascii_lowercase()
+    let unqualified_name = without_paren.rsplit('.').next().unwrap_or(without_paren);
+    unqualified_name.trim_matches('"').to_ascii_lowercase()
 }
 
 pub fn assess_interrupted(
     migration: &Migration,
     bookkeeping_state: &str,
-    schema: &ObservedSchema,
+    observed_schema: &ObservedSchema,
 ) -> InterruptedMigrationReport {
-    let expected = extract_expected_objects(&migration.up);
+    let expected_objects = extract_expected_objects(&migration.up);
     let mut found_objects = Vec::new();
     let mut missing_objects = Vec::new();
 
-    for obj in &expected {
-        if schema.contains(obj) {
-            found_objects.push(obj.label());
+    for expected_object in &expected_objects {
+        if observed_schema.contains(expected_object) {
+            found_objects.push(expected_object.label());
         } else {
-            missing_objects.push(obj.label());
+            missing_objects.push(expected_object.label());
         }
     }
 
-    let (observed_state, message) = if expected.is_empty() {
-        (
-            ObservedState::NotApplied,
-            format!(
-                "migration {} ({}) was interrupted and has no inspectable DDL objects",
-                migration.id, migration.name
-            ),
-        )
-    } else if missing_objects.is_empty() {
-        (
-            ObservedState::Applied,
-            format!(
-                "migration {} ({}) was interrupted before bookkeeping completed, but all expected objects already exist: {}",
-                migration.id,
-                migration.name,
-                found_objects.join(", ")
-            ),
-        )
-    } else if found_objects.is_empty() {
-        (
-            ObservedState::NotApplied,
-            format!(
-                "migration {} ({}) was interrupted before applying; missing expected objects: {}",
-                migration.id,
-                migration.name,
-                missing_objects.join(", ")
-            ),
-        )
-    } else {
-        (
-            ObservedState::Partial,
-            format!(
-                "migration {} ({}) is partially applied; found [{}], missing [{}]",
-                migration.id,
-                migration.name,
-                found_objects.join(", "),
-                missing_objects.join(", ")
-            ),
-        )
-    };
+    let (observed_state, status_message) = determine_observed_state(
+        migration,
+        &expected_objects,
+        &found_objects,
+        &missing_objects,
+    );
 
     InterruptedMigrationReport {
         id: migration.id,
@@ -219,87 +240,169 @@ pub fn assess_interrupted(
         found_objects,
         missing_objects,
         repaired: false,
-        message,
+        message: status_message,
     }
 }
 
-pub async fn inspect_database_schema(client: &Client) -> Result<ObservedSchema, AppError> {
-    let mut schema = ObservedSchema::default();
+fn determine_observed_state(
+    migration: &Migration,
+    expected_objects: &[ExpectedObject],
+    found_objects: &[String],
+    missing_objects: &[String],
+) -> (ObservedState, String) {
+    if expected_objects.is_empty() {
+        return (
+            ObservedState::NotApplied,
+            format!(
+                "migration {} ({}) was interrupted and has no inspectable DDL objects",
+                migration.id, migration.name
+            ),
+        );
+    }
+    if missing_objects.is_empty() {
+        return (
+            ObservedState::Applied,
+            format!(
+                "migration {} ({}) was interrupted before bookkeeping completed, but all expected objects already exist: {}",
+                migration.id,
+                migration.name,
+                found_objects.join(", ")
+            ),
+        );
+    }
+    if found_objects.is_empty() {
+        return (
+            ObservedState::NotApplied,
+            format!(
+                "migration {} ({}) was interrupted before applying; missing expected objects: {}",
+                migration.id,
+                migration.name,
+                missing_objects.join(", ")
+            ),
+        );
+    }
+    (
+        ObservedState::Partial,
+        format!(
+            "migration {} ({}) is partially applied; found [{}], missing [{}]",
+            migration.id,
+            migration.name,
+            found_objects.join(", "),
+            missing_objects.join(", ")
+        ),
+    )
+}
 
-    let table_rows = client
+pub async fn inspect_database_schema(postgres_client: &Client) -> Result<ObservedSchema, AppError> {
+    let tables = load_public_tables(postgres_client).await?;
+    let columns = load_public_columns(postgres_client).await?;
+    let indexes = load_public_indexes(postgres_client).await?;
+
+    Ok(ObservedSchema {
+        tables,
+        columns,
+        indexes,
+    })
+}
+
+async fn load_public_tables(postgres_client: &Client) -> Result<HashSet<String>, AppError> {
+    let table_rows = postgres_client
         .query(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
             &[],
         )
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to inspect tables: {e}")))?;
-    for row in table_rows {
-        let name: String = row.get(0);
-        schema.tables.insert(name.to_ascii_lowercase());
-    }
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect tables: {query_error}"))
+        })?;
 
-    let column_rows = client
+    let mut public_tables = HashSet::new();
+    for table_row in table_rows {
+        let table_name: String = table_row.get(0);
+        public_tables.insert(table_name.to_ascii_lowercase());
+    }
+    Ok(public_tables)
+}
+
+async fn load_public_columns(
+    postgres_client: &Client,
+) -> Result<HashSet<(String, String)>, AppError> {
+    let column_rows = postgres_client
         .query(
             "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'",
             &[],
         )
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to inspect columns: {e}")))?;
-    for row in column_rows {
-        let table: String = row.get(0);
-        let column: String = row.get(1);
-        schema
-            .columns
-            .insert((table.to_ascii_lowercase(), column.to_ascii_lowercase()));
-    }
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect columns: {query_error}"))
+        })?;
 
-    let index_rows = client
+    let mut public_columns = HashSet::new();
+    for column_row in column_rows {
+        let table_name: String = column_row.get(0);
+        let column_name: String = column_row.get(1);
+        public_columns.insert((
+            table_name.to_ascii_lowercase(),
+            column_name.to_ascii_lowercase(),
+        ));
+    }
+    Ok(public_columns)
+}
+
+async fn load_public_indexes(postgres_client: &Client) -> Result<HashSet<String>, AppError> {
+    let index_rows = postgres_client
         .query(
             "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'",
             &[],
         )
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to inspect indexes: {e}")))?;
-    for row in index_rows {
-        let index: String = row.get(0);
-        schema.indexes.insert(index.to_ascii_lowercase());
-    }
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect indexes: {query_error}"))
+        })?;
 
-    Ok(schema)
+    let mut public_indexes = HashSet::new();
+    for index_row in index_rows {
+        let index_name: String = index_row.get(0);
+        public_indexes.insert(index_name.to_ascii_lowercase());
+    }
+    Ok(public_indexes)
 }
 
 pub fn interrupted_lookup(
-    reports: &[InterruptedMigrationReport],
+    interrupted_reports: &[InterruptedMigrationReport],
 ) -> BTreeMap<u64, InterruptedMigrationReport> {
-    reports.iter().map(|r| (r.id, r.clone())).collect()
+    interrupted_reports
+        .iter()
+        .map(|interrupted_report| (interrupted_report.id, interrupted_report.clone()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_migration(id: u64, up: &str) -> Migration {
+    fn sample_migration(migration_id: u64, up_sql: &str) -> Migration {
         Migration {
-            id,
-            ordering_key: format!("20261203-{id:06}"),
-            name: format!("m_{id}"),
-            up: up.into(),
+            id: migration_id,
+            ordering_key: format!("20261203-{migration_id:06}"),
+            name: format!("migration_{migration_id}"),
+            up: up_sql.into(),
             down: "SELECT 1;".into(),
-            checksum: format!("sum-{id}"),
+            checksum: format!("sum-{migration_id}"),
         }
     }
 
     #[test]
     fn extract_expected_objects_parses_tables_columns_and_indexes() {
-        let sql = r#"
+        let up_sql = r#"
             CREATE TABLE IF NOT EXISTS public."Users" (id int primary key);
             ALTER TABLE users ADD COLUMN IF NOT EXISTS email text;
             CREATE UNIQUE INDEX CONCURRENTLY idx_users_email ON users (email);
         "#;
 
-        let objects = extract_expected_objects(sql);
+        let extracted_objects = extract_expected_objects(up_sql);
         assert_eq!(
-            objects,
+            extracted_objects,
             vec![
                 ExpectedObject::Table("users".into()),
                 ExpectedObject::Column {
@@ -318,10 +421,10 @@ mod tests {
             "CREATE TABLE users (id int); CREATE TABLE posts (id int);",
         );
 
-        let mut full_schema = ObservedSchema::default();
-        full_schema.tables.insert("users".into());
-        full_schema.tables.insert("posts".into());
-        let applied_report = assess_interrupted(&migration, "applying", &full_schema);
+        let mut complete_schema = ObservedSchema::default();
+        complete_schema.tables.insert("users".into());
+        complete_schema.tables.insert("posts".into());
+        let applied_report = assess_interrupted(&migration, "applying", &complete_schema);
         assert_eq!(applied_report.observed_state, ObservedState::Applied);
         assert!(applied_report.missing_objects.is_empty());
 

@@ -2,36 +2,38 @@ use tokio_postgres::{Client, Config, NoTls};
 
 use crate::error::AppError;
 
-pub fn validate_dsn(dsn: &str) -> Result<(), AppError> {
-    if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")) {
+pub fn validate_dsn(database_dsn: &str) -> Result<(), AppError> {
+    if !(database_dsn.starts_with("postgres://") || database_dsn.starts_with("postgresql://")) {
         return Err(AppError::Validation(
             "dsn must start with postgres:// or postgresql://".into(),
         ));
     }
 
-    let config: Config = dsn
-        .parse()
-        .map_err(|e| AppError::Validation(format!("invalid postgres dsn: {e}")))?;
+    let parsed_config: Config = database_dsn.parse().map_err(|parse_error| {
+        AppError::Validation(format!("invalid postgres dsn: {parse_error}"))
+    })?;
 
-    if config.get_hosts().is_empty() {
+    if parsed_config.get_hosts().is_empty() {
         return Err(AppError::Validation("dsn must include a host".into()));
     }
 
     Ok(())
 }
 
-pub async fn connect(dsn: &str) -> Result<Client, AppError> {
-    let (client, connection) = tokio_postgres::connect(dsn, NoTls)
+pub async fn connect(database_dsn: &str) -> Result<Client, AppError> {
+    let (postgres_client, connection_task) = tokio_postgres::connect(database_dsn, NoTls)
         .await
-        .map_err(|e| AppError::Unprocessable(format!("failed to connect to database: {e}")))?;
+        .map_err(|connect_error| {
+            AppError::Unprocessable(format!("failed to connect to database: {connect_error}"))
+        })?;
 
     tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("postgres connection error: {e}");
+        if let Err(connection_error) = connection_task.await {
+            eprintln!("postgres connection error: {connection_error}");
         }
     });
 
-    Ok(client)
+    Ok(postgres_client)
 }
 
 #[cfg(test)]
@@ -60,17 +62,19 @@ mod tests {
 
     #[tokio::test]
     async fn connect_returns_unprocessable_when_database_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
-        let port = listener
+        let ephemeral_listener =
+            TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+        let unused_port = ephemeral_listener
             .local_addr()
             .expect("local_addr should succeed")
             .port();
-        drop(listener);
+        drop(ephemeral_listener);
 
-        let dsn = format!("postgres://postgres:postgres@127.0.0.1:{port}/dev?sslmode=disable");
-        let err = connect(&dsn)
+        let unreachable_dsn =
+            format!("postgres://postgres:postgres@127.0.0.1:{unused_port}/dev?sslmode=disable");
+        let connect_error = connect(&unreachable_dsn)
             .await
             .expect_err("unreachable database should fail");
-        assert!(matches!(err, AppError::Unprocessable(_)));
+        assert!(matches!(connect_error, AppError::Unprocessable(_)));
     }
 }

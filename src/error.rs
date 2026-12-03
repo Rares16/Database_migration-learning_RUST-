@@ -15,26 +15,36 @@ pub enum AppError {
 }
 
 impl From<JsonRejection> for AppError {
-    fn from(rejection: JsonRejection) -> Self {
-        Self::Validation(rejection.body_text())
+    fn from(json_rejection: JsonRejection) -> Self {
+        Self::Validation(json_rejection.body_text())
     }
 }
 
 impl From<PathRejection> for AppError {
-    fn from(rejection: PathRejection) -> Self {
-        Self::Validation(rejection.body_text())
+    fn from(path_rejection: PathRejection) -> Self {
+        Self::Validation(path_rejection.body_text())
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code, message) = match self {
-            Self::Validation(msg) => (StatusCode::BAD_REQUEST, "validation", msg),
-            Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
-            Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
-            Self::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", msg),
+        let (http_status, error_code, error_message) = match self {
+            Self::Validation(error_message) => {
+                (StatusCode::BAD_REQUEST, "validation", error_message)
+            }
+            Self::NotFound(error_message) => (StatusCode::NOT_FOUND, "not_found", error_message),
+            Self::Conflict(error_message) => (StatusCode::CONFLICT, "conflict", error_message),
+            Self::Unprocessable(error_message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unprocessable",
+                error_message,
+            ),
         };
-        (status, Json(json!({ "error": code, "message": message }))).into_response()
+        (
+            http_status,
+            Json(json!({ "error": error_code, "message": error_message })),
+        )
+            .into_response()
     }
 }
 
@@ -44,19 +54,20 @@ mod tests {
     use axum::body::to_bytes;
     use serde_json::Value;
 
-    async fn decode(err: AppError) -> (StatusCode, Value) {
-        let response = err.into_response();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), usize::MAX)
+    async fn decode_error_response(app_error: AppError) -> (StatusCode, Value) {
+        let http_response = app_error.into_response();
+        let http_status = http_response.status();
+        let body_bytes = to_bytes(http_response.into_body(), usize::MAX)
             .await
             .expect("response body should be readable");
-        let body: Value = serde_json::from_slice(&bytes).expect("body should be valid json");
-        (status, body)
+        let parsed_body: Value =
+            serde_json::from_slice(&body_bytes).expect("body should be valid json");
+        (http_status, parsed_body)
     }
 
     #[tokio::test]
     async fn error_variants_map_to_contract_status_and_json() {
-        let cases = [
+        let error_cases = [
             (
                 AppError::Validation("missing name".into()),
                 StatusCode::BAD_REQUEST,
@@ -83,12 +94,12 @@ mod tests {
             ),
         ];
 
-        for (err, expected_status, expected_code, expected_msg) in cases {
-            let (status, body) = decode(err).await;
-            assert_eq!(status, expected_status);
+        for (app_error, expected_status, expected_code, expected_message) in error_cases {
+            let (actual_status, actual_body) = decode_error_response(app_error).await;
+            assert_eq!(actual_status, expected_status);
             assert_eq!(
-                body,
-                json!({ "error": expected_code, "message": expected_msg })
+                actual_body,
+                json!({ "error": expected_code, "message": expected_message })
             );
         }
     }

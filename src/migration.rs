@@ -14,27 +14,27 @@ pub struct Migration {
     pub checksum: String,
 }
 
-pub fn compute_checksum(up: &str, down: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(up.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(down.as_bytes());
-    let digest = hasher.finalize();
+pub fn compute_checksum(up_sql: &str, down_sql: &str) -> String {
+    let mut sha_hasher = Sha256::new();
+    sha_hasher.update(up_sql.as_bytes());
+    sha_hasher.update(b"\0");
+    sha_hasher.update(down_sql.as_bytes());
+    let digest_bytes = sha_hasher.finalize();
 
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
+    let mut hex_checksum = String::with_capacity(digest_bytes.len() * 2);
+    for digest_byte in digest_bytes {
+        let _ = write!(hex_checksum, "{digest_byte:02x}");
     }
-    hex
+    hex_checksum
 }
 
-pub fn ordering_key_for(date_yyyymmdd: &str, id: u64) -> String {
-    format!("{date_yyyymmdd}-{id:06}")
+pub fn ordering_key_for(date_yyyymmdd: &str, migration_id: u64) -> String {
+    format!("{date_yyyymmdd}-{migration_id:06}")
 }
 
-pub fn next_ordering_key(id: u64) -> String {
-    let today = Utc::now().format("%Y%m%d").to_string();
-    ordering_key_for(&today, id)
+pub fn next_ordering_key(migration_id: u64) -> String {
+    let utc_date = Utc::now().format("%Y%m%d").to_string();
+    ordering_key_for(&utc_date, migration_id)
 }
 
 #[cfg(test)]
@@ -43,25 +43,27 @@ mod tests {
 
     #[test]
     fn checksum_is_deterministic_and_sensitive_to_changes() {
-        let a = compute_checksum("CREATE TABLE t (id int);", "DROP TABLE t;");
-        let b = compute_checksum("CREATE TABLE t (id int);", "DROP TABLE t;");
-        let edited_up = compute_checksum("CREATE TABLE t (id int, email text);", "DROP TABLE t;");
-        let edited_down = compute_checksum("CREATE TABLE t (id int);", "DROP TABLE IF EXISTS t;");
+        let initial_sum = compute_checksum("CREATE TABLE t (id int);", "DROP TABLE t;");
+        let repeated_sum = compute_checksum("CREATE TABLE t (id int);", "DROP TABLE t;");
+        let edited_up_sum =
+            compute_checksum("CREATE TABLE t (id int, email text);", "DROP TABLE t;");
+        let edited_down_sum =
+            compute_checksum("CREATE TABLE t (id int);", "DROP TABLE IF EXISTS t;");
 
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert_ne!(a, edited_up);
-        assert_ne!(a, edited_down);
+        assert_eq!(initial_sum, repeated_sum);
+        assert_eq!(initial_sum.len(), 64);
+        assert_ne!(initial_sum, edited_up_sum);
+        assert_ne!(initial_sum, edited_down_sum);
     }
 
     #[test]
     fn ordering_key_is_stable_and_sortable_within_same_day() {
-        let first = ordering_key_for("20261201", 1);
-        let second = ordering_key_for("20261201", 2);
-        let next_day = ordering_key_for("20261202", 3);
+        let first_key = ordering_key_for("20261201", 1);
+        let second_key = ordering_key_for("20261201", 2);
+        let next_day_key = ordering_key_for("20261202", 3);
 
-        assert_eq!(first, "20261201-000001");
-        assert!(first < second);
-        assert!(second < next_day);
+        assert_eq!(first_key, "20261201-000001");
+        assert!(first_key < second_key);
+        assert!(second_key < next_day_key);
     }
 }

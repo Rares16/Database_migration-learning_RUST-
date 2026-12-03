@@ -42,29 +42,27 @@ use state::{Database, SharedState};
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    let cli_arguments: Vec<String> = std::env::args().skip(1).collect();
+    if cli_arguments
+        .iter()
+        .any(|cli_argument| cli_argument == "--version" || cli_argument == "-V")
+    {
         println!("{}", version::as_json());
         return ExitCode::SUCCESS;
     }
 
     match serve() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
+        Err(startup_error) => {
+            eprintln!("error: {startup_error}");
             ExitCode::FAILURE
         }
     }
 }
 
-#[tokio::main]
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    STARTED.set(Instant::now()).ok();
-
-    let shared_state = state::shared();
-
+fn build_router(shared_state: SharedState) -> Router {
     // ---- the common contract: four routes, identical in every project ------
-    let app = Router::new()
+    Router::new()
         .route("/databases", post(create_database))
         .route("/databases/{id}/status", get(database_status))
         .route("/databases/{id}/apply", post(apply_database))
@@ -75,17 +73,25 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/", get(index))
         .route("/reset", post(reset))
-        .with_state(shared_state);
+        .with_state(shared_state)
     // ---- your own routes go above ------------------------------------------
+}
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+#[tokio::main]
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    STARTED.set(Instant::now()).ok();
+
+    let shared_state = state::shared();
+    let app_router = build_router(shared_state);
+
+    let tcp_listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
     eprintln!(
         "listening on 0.0.0.0:8080, commit {}",
         version::current().commit
     );
 
     // Finish in-flight requests when Docker stops the container.
-    axum::serve(listener, app)
+    axum::serve(tcp_listener, app_router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -100,20 +106,20 @@ struct CreateDatabaseRequest {
 }
 
 async fn create_database(
-    State(state): State<SharedState>,
-    payload: Result<Json<CreateDatabaseRequest>, JsonRejection>,
+    State(shared_state): State<SharedState>,
+    request_payload: Result<Json<CreateDatabaseRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Database>), AppError> {
-    let Json(req) = payload?;
-    let name = require_non_empty(&req.name, "name")?;
-    let dsn = require_non_empty(&req.dsn, "dsn")?;
-    db::validate_dsn(dsn)?;
+    let Json(create_request) = request_payload?;
+    let database_name = require_non_empty(&create_request.name, "name")?;
+    let database_dsn = require_non_empty(&create_request.dsn, "dsn")?;
+    db::validate_dsn(database_dsn)?;
 
-    let db = state
+    let created_database = shared_state
         .lock()
         .expect("state mutex poisoned")
-        .add_database(name.to_string(), dsn.to_string());
+        .add_database(database_name.to_string(), database_dsn.to_string());
 
-    Ok((StatusCode::CREATED, Json(db)))
+    Ok((StatusCode::CREATED, Json(created_database)))
 }
 
 #[derive(Deserialize)]
@@ -130,54 +136,64 @@ struct UpdateMigrationRequest {
     down: String,
 }
 
-fn require_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, AppError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::Validation(format!("{field} must not be empty")));
+fn require_non_empty<'a>(raw_value: &'a str, field_name: &str) -> Result<&'a str, AppError> {
+    let trimmed_value = raw_value.trim();
+    if trimmed_value.is_empty() {
+        return Err(AppError::Validation(format!(
+            "{field_name} must not be empty"
+        )));
     }
-    Ok(trimmed)
+    Ok(trimmed_value)
 }
 
 async fn create_migration(
-    State(state): State<SharedState>,
-    payload: Result<Json<CreateMigrationRequest>, JsonRejection>,
+    State(shared_state): State<SharedState>,
+    request_payload: Result<Json<CreateMigrationRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Migration>), AppError> {
-    let Json(req) = payload?;
-    let name = require_non_empty(&req.name, "name")?;
-    let up = require_non_empty(&req.up, "up")?;
-    let down = require_non_empty(&req.down, "down")?;
+    let Json(create_request) = request_payload?;
+    let migration_name = require_non_empty(&create_request.name, "name")?;
+    let up_sql = require_non_empty(&create_request.up, "up")?;
+    let down_sql = require_non_empty(&create_request.down, "down")?;
 
-    let migration = state.lock().expect("state mutex poisoned").add_migration(
-        name.to_string(),
-        up.to_string(),
-        down.to_string(),
-    );
+    let created_migration = shared_state
+        .lock()
+        .expect("state mutex poisoned")
+        .add_migration(
+            migration_name.to_string(),
+            up_sql.to_string(),
+            down_sql.to_string(),
+        );
 
-    Ok((StatusCode::CREATED, Json(migration)))
+    Ok((StatusCode::CREATED, Json(created_migration)))
 }
 
 async fn update_migration(
-    State(state): State<SharedState>,
-    id: Result<Path<u64>, PathRejection>,
-    payload: Result<Json<UpdateMigrationRequest>, JsonRejection>,
+    State(shared_state): State<SharedState>,
+    path_id: Result<Path<u64>, PathRejection>,
+    request_payload: Result<Json<UpdateMigrationRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Migration>), AppError> {
-    let Path(id) = id?;
-    let Json(req) = payload?;
+    let Path(migration_id) = path_id?;
+    let Json(update_request) = request_payload?;
 
-    let name = match req.name.as_deref() {
-        Some(raw) => Some(require_non_empty(raw, "name")?.to_string()),
+    let optional_name = match update_request.name.as_deref() {
+        Some(raw_name) => Some(require_non_empty(raw_name, "name")?.to_string()),
         None => None,
     };
-    let up = require_non_empty(&req.up, "up")?;
-    let down = require_non_empty(&req.down, "down")?;
+    let up_sql = require_non_empty(&update_request.up, "up")?;
+    let down_sql = require_non_empty(&update_request.down, "down")?;
 
-    let updated = state
+    let updated_migration = shared_state
         .lock()
         .expect("state mutex poisoned")
-        .update_migration(id, name, up.to_string(), down.to_string())
-        .ok_or_else(|| AppError::NotFound(format!("migration {id} not found")))?;
+        .update_migration(
+            migration_id,
+            optional_name,
+            up_sql.to_string(),
+            down_sql.to_string(),
+        )
+        .ok_or_else(|| AppError::NotFound(format!("migration {migration_id} not found")))?;
 
-    Ok((StatusCode::OK, Json(updated)))
+    Ok((StatusCode::OK, Json(updated_migration)))
 }
 
 #[derive(Deserialize)]
@@ -186,46 +202,50 @@ struct ApplyRequest {
 }
 
 fn snapshot_database_and_migrations(
-    state: &SharedState,
-    id: u64,
+    shared_state: &SharedState,
+    database_id: u64,
 ) -> Result<(Database, Vec<Migration>), AppError> {
-    let guard = state.lock().expect("state mutex poisoned");
-    let db = guard
-        .get_database(id)
-        .ok_or_else(|| AppError::NotFound(format!("database {id} not found")))?;
-    Ok((db, guard.migrations.clone()))
+    let state_guard = shared_state.lock().expect("state mutex poisoned");
+    let target_database = state_guard
+        .get_database(database_id)
+        .ok_or_else(|| AppError::NotFound(format!("database {database_id} not found")))?;
+    Ok((target_database, state_guard.migrations.clone()))
 }
 
 async fn database_status(
-    State(state): State<SharedState>,
-    id: Result<Path<u64>, PathRejection>,
+    State(shared_state): State<SharedState>,
+    path_id: Result<Path<u64>, PathRejection>,
 ) -> Result<(StatusCode, Json<DatabaseStatus>), AppError> {
-    let Path(id) = id?;
-    let (database, migrations) = snapshot_database_and_migrations(&state, id)?;
-    let status = runner::get_status(&database, &migrations).await?;
-    Ok((StatusCode::OK, Json(status)))
+    let Path(database_id) = path_id?;
+    let (target_database, migrations) =
+        snapshot_database_and_migrations(&shared_state, database_id)?;
+    let status_report = runner::get_status(&target_database, &migrations).await?;
+    Ok((StatusCode::OK, Json(status_report)))
 }
 
 async fn apply_database(
-    State(state): State<SharedState>,
-    id: Result<Path<u64>, PathRejection>,
-    payload: Result<Json<ApplyRequest>, JsonRejection>,
+    State(shared_state): State<SharedState>,
+    path_id: Result<Path<u64>, PathRejection>,
+    request_payload: Result<Json<ApplyRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApplyResult>), AppError> {
-    let Path(id) = id?;
-    let Json(req) = payload?;
-    let (database, migrations) = snapshot_database_and_migrations(&state, id)?;
-    let result = runner::apply_migrations(&database, &migrations, req.dry_run).await?;
-    Ok((StatusCode::OK, Json(result)))
+    let Path(database_id) = path_id?;
+    let Json(apply_request) = request_payload?;
+    let (target_database, migrations) =
+        snapshot_database_and_migrations(&shared_state, database_id)?;
+    let apply_result =
+        runner::apply_migrations(&target_database, &migrations, apply_request.dry_run).await?;
+    Ok((StatusCode::OK, Json(apply_result)))
 }
 
 async fn rollback_database(
-    State(state): State<SharedState>,
-    id: Result<Path<u64>, PathRejection>,
+    State(shared_state): State<SharedState>,
+    path_id: Result<Path<u64>, PathRejection>,
 ) -> Result<(StatusCode, Json<RollbackResult>), AppError> {
-    let Path(id) = id?;
-    let (database, migrations) = snapshot_database_and_migrations(&state, id)?;
-    let result = runner::rollback_last_migration(&database, &migrations).await?;
-    Ok((StatusCode::OK, Json(result)))
+    let Path(database_id) = path_id?;
+    let (target_database, migrations) =
+        snapshot_database_and_migrations(&shared_state, database_id)?;
+    let rollback_result = runner::rollback_last_migration(&target_database, &migrations).await?;
+    Ok((StatusCode::OK, Json(rollback_result)))
 }
 
 async fn version_route() -> impl IntoResponse {
@@ -233,18 +253,21 @@ async fn version_route() -> impl IntoResponse {
 }
 
 async fn health() -> impl IntoResponse {
-    let uptime = STARTED.get().map(|s| s.elapsed().as_secs()).unwrap_or(0);
-    Json(json!({ "status": "ok", "uptime_seconds": uptime }))
+    let uptime_seconds = STARTED
+        .get()
+        .map(|started_instant| started_instant.elapsed().as_secs())
+        .unwrap_or(0);
+    Json(json!({ "status": "ok", "uptime_seconds": uptime_seconds }))
 }
 
 /// The identity page. Replace the placeholders with your own details; the
 /// marking script reads this page.
 async fn index() -> impl IntoResponse {
-    let app = version::current().app;
+    let app_name = version::current().app;
     Html(format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\n\
-         <title>{app}</title><body>\n\
-         <h1>{app}</h1>\n\
+         <title>{app_name}</title><body>\n\
+         <h1>{app_name}</h1>\n\
          <p>Dodenciu Rares, group 1</p>\n\
          <p>Project 11: Database Migration Manager</p>\n\
          </body></html>"
@@ -254,8 +277,8 @@ async fn index() -> impl IntoResponse {
 /// Discards everything the service holds, so tests can start from a known state
 /// without restarting the container. If your project persists data, this clears
 /// what was persisted too.
-async fn reset(State(state): State<SharedState>) -> impl IntoResponse {
-    state.lock().expect("state mutex poisoned").reset();
+async fn reset(State(shared_state): State<SharedState>) -> impl IntoResponse {
+    shared_state.lock().expect("state mutex poisoned").reset();
     StatusCode::NO_CONTENT
 }
 
@@ -266,31 +289,43 @@ mod tests {
     use axum::extract::FromRequest;
     use axum::http::Request;
     use serde_json::Value;
+    use std::net::TcpListener;
+
+    fn unreachable_postgres_dsn() -> String {
+        let ephemeral_listener =
+            TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+        let unused_port = ephemeral_listener
+            .local_addr()
+            .expect("local_addr should succeed")
+            .port();
+        drop(ephemeral_listener);
+        format!("postgres://postgres:postgres@127.0.0.1:{unused_port}/dev?sslmode=disable")
+    }
 
     #[tokio::test]
     async fn reset_handler_returns_no_content_and_clears_state() {
-        let shared = state::shared();
+        let shared_state = state::shared();
         {
-            let mut guard = shared.lock().expect("state mutex poisoned");
-            guard.add_database("dev".into(), "postgres://localhost/dev".into());
-            guard.next_migration_id = 7;
+            let mut state_guard = shared_state.lock().expect("state mutex poisoned");
+            state_guard.add_database("dev".into(), "postgres://localhost/dev".into());
+            state_guard.next_migration_id = 7;
         }
 
-        let response = reset(State(shared.clone())).await.into_response();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let http_response = reset(State(shared_state.clone())).await.into_response();
+        assert_eq!(http_response.status(), StatusCode::NO_CONTENT);
 
-        let guard = shared.lock().expect("state mutex poisoned");
-        assert_eq!(guard.next_database_id, 1);
-        assert_eq!(guard.next_migration_id, 1);
-        assert!(guard.databases.is_empty());
+        let state_guard = shared_state.lock().expect("state mutex poisoned");
+        assert_eq!(state_guard.next_database_id, 1);
+        assert_eq!(state_guard.next_migration_id, 1);
+        assert!(state_guard.databases.is_empty());
     }
 
     #[tokio::test]
     async fn create_database_assigns_ids_and_returns_created() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let (status, Json(first)) = create_database(
-            State(shared.clone()),
+        let (first_status, Json(first_database)) = create_database(
+            State(shared_state.clone()),
             Ok(Json(CreateDatabaseRequest {
                 name: " dev ".into(),
                 dsn: "postgres://postgres:postgres@db:5432/dev".into(),
@@ -299,12 +334,12 @@ mod tests {
         .await
         .expect("valid request should succeed");
 
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(first.id, 1);
-        assert_eq!(first.name, "dev");
+        assert_eq!(first_status, StatusCode::CREATED);
+        assert_eq!(first_database.id, 1);
+        assert_eq!(first_database.name, "dev");
 
-        let (status2, Json(second)) = create_database(
-            State(shared),
+        let (second_status, Json(second_database)) = create_database(
+            State(shared_state),
             Ok(Json(CreateDatabaseRequest {
                 name: "prod".into(),
                 dsn: "postgres://postgres:postgres@db:5432/prod".into(),
@@ -313,16 +348,16 @@ mod tests {
         .await
         .expect("second request should succeed");
 
-        assert_eq!(status2, StatusCode::CREATED);
-        assert_eq!(second.id, 2);
+        assert_eq!(second_status, StatusCode::CREATED);
+        assert_eq!(second_database.id, 2);
     }
 
     #[tokio::test]
     async fn create_database_rejects_empty_fields() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let err = create_database(
-            State(shared.clone()),
+        let empty_name_error = create_database(
+            State(shared_state.clone()),
             Ok(Json(CreateDatabaseRequest {
                 name: "   ".into(),
                 dsn: "postgres://localhost/dev".into(),
@@ -330,10 +365,13 @@ mod tests {
         )
         .await
         .expect_err("empty name should fail");
-        assert_eq!(err, AppError::Validation("name must not be empty".into()));
+        assert_eq!(
+            empty_name_error,
+            AppError::Validation("name must not be empty".into())
+        );
 
-        let err = create_database(
-            State(shared.clone()),
+        let empty_dsn_error = create_database(
+            State(shared_state.clone()),
             Ok(Json(CreateDatabaseRequest {
                 name: "dev".into(),
                 dsn: "".into(),
@@ -341,10 +379,13 @@ mod tests {
         )
         .await
         .expect_err("empty dsn should fail");
-        assert_eq!(err, AppError::Validation("dsn must not be empty".into()));
+        assert_eq!(
+            empty_dsn_error,
+            AppError::Validation("dsn must not be empty".into())
+        );
 
-        let err = create_database(
-            State(shared),
+        let invalid_scheme_error = create_database(
+            State(shared_state),
             Ok(Json(CreateDatabaseRequest {
                 name: "dev".into(),
                 dsn: "mysql://localhost/dev".into(),
@@ -352,41 +393,42 @@ mod tests {
         )
         .await
         .expect_err("non-postgres dsn should fail");
-        assert!(matches!(err, AppError::Validation(_)));
+        assert!(matches!(invalid_scheme_error, AppError::Validation(_)));
     }
 
     #[tokio::test]
     async fn create_database_rejects_malformed_json_with_validation_error() {
-        let shared = state::shared();
-        let req = Request::builder()
+        let shared_state = state::shared();
+        let http_request = Request::builder()
             .method("POST")
             .uri("/databases")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(r#"{"name":"dev"}"#))
             .expect("request should build");
 
-        let payload = Result::<Json<CreateDatabaseRequest>, JsonRejection>::from_request(req, &())
-            .await
-            .expect("Result<Json, JsonRejection> extraction never fails");
+        let request_payload =
+            Result::<Json<CreateDatabaseRequest>, JsonRejection>::from_request(http_request, &())
+                .await
+                .expect("Result<Json, JsonRejection> extraction never fails");
 
-        let response = create_database(State(shared), payload)
+        let http_response = create_database(State(shared_state), request_payload)
             .await
             .into_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(http_response.status(), StatusCode::BAD_REQUEST);
 
-        let bytes = to_bytes(response.into_body(), usize::MAX)
+        let body_bytes = to_bytes(http_response.into_body(), usize::MAX)
             .await
             .expect("body should be readable");
-        let body: Value = serde_json::from_slice(&bytes).expect("body should be json");
-        assert_eq!(body["error"], "validation");
+        let parsed_body: Value = serde_json::from_slice(&body_bytes).expect("body should be json");
+        assert_eq!(parsed_body["error"], "validation");
     }
 
     #[tokio::test]
     async fn create_and_update_migration_workflow() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let (status, Json(created)) = create_migration(
-            State(shared.clone()),
+        let (create_status, Json(created_migration)) = create_migration(
+            State(shared_state.clone()),
             Ok(Json(CreateMigrationRequest {
                 name: "create_users".into(),
                 up: "CREATE TABLE users (id int primary key);".into(),
@@ -396,13 +438,13 @@ mod tests {
         .await
         .expect("create_migration should succeed");
 
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(created.id, 1);
-        assert_eq!(created.name, "create_users");
-        assert_eq!(created.checksum.len(), 64);
+        assert_eq!(create_status, StatusCode::CREATED);
+        assert_eq!(created_migration.id, 1);
+        assert_eq!(created_migration.name, "create_users");
+        assert_eq!(created_migration.checksum.len(), 64);
 
-        let (update_status, Json(updated)) = update_migration(
-            State(shared.clone()),
+        let (update_status, Json(updated_migration)) = update_migration(
+            State(shared_state.clone()),
             Ok(Path(1)),
             Ok(Json(UpdateMigrationRequest {
                 name: None,
@@ -414,13 +456,16 @@ mod tests {
         .expect("update_migration should succeed without name");
 
         assert_eq!(update_status, StatusCode::OK);
-        assert_eq!(updated.id, 1);
-        assert_eq!(updated.name, "create_users");
-        assert_eq!(updated.ordering_key, created.ordering_key);
-        assert_ne!(updated.checksum, created.checksum);
+        assert_eq!(updated_migration.id, 1);
+        assert_eq!(updated_migration.name, "create_users");
+        assert_eq!(
+            updated_migration.ordering_key,
+            created_migration.ordering_key
+        );
+        assert_ne!(updated_migration.checksum, created_migration.checksum);
 
-        let not_found = update_migration(
-            State(shared),
+        let not_found_error = update_migration(
+            State(shared_state),
             Ok(Path(99)),
             Ok(Json(UpdateMigrationRequest {
                 name: None,
@@ -432,17 +477,17 @@ mod tests {
         .expect_err("unknown id should return NotFound");
 
         assert_eq!(
-            not_found,
+            not_found_error,
             AppError::NotFound("migration 99 not found".into())
         );
     }
 
     #[tokio::test]
     async fn create_migration_rejects_empty_fields() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let err = create_migration(
-            State(shared),
+        let validation_error = create_migration(
+            State(shared_state),
             Ok(Json(CreateMigrationRequest {
                 name: "create_users".into(),
                 up: "   ".into(),
@@ -452,99 +497,89 @@ mod tests {
         .await
         .expect_err("empty up should fail");
 
-        assert_eq!(err, AppError::Validation("up must not be empty".into()));
+        assert_eq!(
+            validation_error,
+            AppError::Validation("up must not be empty".into())
+        );
     }
 
     #[tokio::test]
     async fn apply_database_returns_not_found_for_missing_database() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let err = apply_database(
-            State(shared),
+        let not_found_error = apply_database(
+            State(shared_state),
             Ok(Path(42)),
             Ok(Json(ApplyRequest { dry_run: true })),
         )
         .await
         .expect_err("unknown database should fail");
 
-        assert_eq!(err, AppError::NotFound("database 42 not found".into()));
+        assert_eq!(
+            not_found_error,
+            AppError::NotFound("database 42 not found".into())
+        );
     }
 
     #[tokio::test]
     async fn apply_database_returns_unprocessable_when_database_is_unreachable() {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
-        let port = listener
-            .local_addr()
-            .expect("local_addr should succeed")
-            .port();
-        drop(listener);
-
-        let shared = state::shared();
+        let shared_state = state::shared();
         {
-            let mut guard = shared.lock().expect("state mutex poisoned");
-            guard.add_database(
-                "dev".into(),
-                format!("postgres://postgres:postgres@127.0.0.1:{port}/dev?sslmode=disable"),
-            );
+            let mut state_guard = shared_state.lock().expect("state mutex poisoned");
+            state_guard.add_database("dev".into(), unreachable_postgres_dsn());
         }
 
-        let err = apply_database(
-            State(shared),
+        let unreachable_error = apply_database(
+            State(shared_state),
             Ok(Path(1)),
             Ok(Json(ApplyRequest { dry_run: false })),
         )
         .await
         .expect_err("unreachable database should return unprocessable");
 
-        assert!(matches!(err, AppError::Unprocessable(_)));
+        assert!(matches!(unreachable_error, AppError::Unprocessable(_)));
     }
 
     #[tokio::test]
     async fn database_status_returns_not_found_for_missing_database() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let err = database_status(State(shared), Ok(Path(99)))
+        let not_found_error = database_status(State(shared_state), Ok(Path(99)))
             .await
             .expect_err("unknown database should fail");
 
-        assert_eq!(err, AppError::NotFound("database 99 not found".into()));
+        assert_eq!(
+            not_found_error,
+            AppError::NotFound("database 99 not found".into())
+        );
     }
 
     #[tokio::test]
     async fn rollback_database_returns_not_found_for_missing_database() {
-        let shared = state::shared();
+        let shared_state = state::shared();
 
-        let err = rollback_database(State(shared), Ok(Path(99)))
+        let not_found_error = rollback_database(State(shared_state), Ok(Path(99)))
             .await
             .expect_err("unknown database should fail");
 
-        assert_eq!(err, AppError::NotFound("database 99 not found".into()));
+        assert_eq!(
+            not_found_error,
+            AppError::NotFound("database 99 not found".into())
+        );
     }
 
     #[tokio::test]
     async fn rollback_database_returns_unprocessable_when_database_is_unreachable() {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
-        let port = listener
-            .local_addr()
-            .expect("local_addr should succeed")
-            .port();
-        drop(listener);
-
-        let shared = state::shared();
+        let shared_state = state::shared();
         {
-            let mut guard = shared.lock().expect("state mutex poisoned");
-            guard.add_database(
-                "dev".into(),
-                format!("postgres://postgres:postgres@127.0.0.1:{port}/dev?sslmode=disable"),
-            );
+            let mut state_guard = shared_state.lock().expect("state mutex poisoned");
+            state_guard.add_database("dev".into(), unreachable_postgres_dsn());
         }
 
-        let err = rollback_database(State(shared), Ok(Path(1)))
+        let unreachable_error = rollback_database(State(shared_state), Ok(Path(1)))
             .await
             .expect_err("unreachable database should return unprocessable");
 
-        assert!(matches!(err, AppError::Unprocessable(_)));
+        assert!(matches!(unreachable_error, AppError::Unprocessable(_)));
     }
 }
