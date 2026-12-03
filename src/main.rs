@@ -9,6 +9,7 @@
 
 mod db;
 mod error;
+mod lock;
 mod migration;
 mod runner;
 mod state;

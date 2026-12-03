@@ -6,6 +6,7 @@ use tokio_postgres::Client;
 
 use crate::db;
 use crate::error::AppError;
+use crate::lock;
 use crate::migration::Migration;
 use crate::state::Database;
 
@@ -146,29 +147,28 @@ pub async fn get_status(
     Ok(evaluate_status(database.id, migrations, &records))
 }
 
-pub async fn apply_migrations(
-    database: &Database,
-    migrations: &[Migration],
-    dry_run: bool,
-) -> Result<ApplyResult, AppError> {
-    let client = db::connect(&database.dsn).await?;
-    let records = load_applied_records(&client, !dry_run).await?;
-    let status = evaluate_status(database.id, migrations, &records);
-
+fn ensure_no_drift(status: &DatabaseStatus) -> Result<(), AppError> {
     if let Some(first_drift) = status.drifted.first() {
         return Err(AppError::Conflict(format!(
             "migration {} ({}) has drifted since it was applied",
             first_drift.id, first_drift.name
         )));
     }
+    Ok(())
+}
 
-    let pending_ids: BTreeMap<u64, ()> = status.pending.iter().map(|m| (m.id, ())).collect();
-    let pending_migrations: Vec<Migration> = sort_migrations(migrations)
-        .into_iter()
-        .filter(|m| pending_ids.contains_key(&m.id))
-        .collect();
+pub async fn apply_migrations(
+    database: &Database,
+    migrations: &[Migration],
+    dry_run: bool,
+) -> Result<ApplyResult, AppError> {
+    let client = db::connect(&database.dsn).await?;
 
     if dry_run {
+        let records = load_applied_records(&client, false).await?;
+        let status = evaluate_status(database.id, migrations, &records);
+        ensure_no_drift(&status)?;
+
         return Ok(ApplyResult {
             database_id: database.id,
             dry_run: true,
@@ -177,8 +177,32 @@ pub async fn apply_migrations(
         });
     }
 
+    let owner_token = lock::acquire(&client).await?;
+    let outcome = apply_locked(&client, database, migrations, &owner_token).await;
+    let _ = lock::release(&client, &owner_token).await;
+    outcome
+}
+
+async fn apply_locked(
+    client: &Client,
+    database: &Database,
+    migrations: &[Migration],
+    owner_token: &str,
+) -> Result<ApplyResult, AppError> {
+    let records = load_applied_records(client, true).await?;
+    let status = evaluate_status(database.id, migrations, &records);
+    ensure_no_drift(&status)?;
+
+    let pending_ids: BTreeMap<u64, ()> = status.pending.iter().map(|m| (m.id, ())).collect();
+    let pending_migrations: Vec<Migration> = sort_migrations(migrations)
+        .into_iter()
+        .filter(|m| pending_ids.contains_key(&m.id))
+        .collect();
+
     let mut applied = Vec::new();
     for migration in &pending_migrations {
+        lock::refresh(client, owner_token).await?;
+
         client.batch_execute(&migration.up).await.map_err(|e| {
             AppError::Unprocessable(format!(
                 "migration {} ({}) failed: {e}",
@@ -252,7 +276,18 @@ pub async fn rollback_last_migration(
     migrations: &[Migration],
 ) -> Result<RollbackResult, AppError> {
     let client = db::connect(&database.dsn).await?;
-    let records = load_applied_records(&client, false).await?;
+    let owner_token = lock::acquire(&client).await?;
+    let outcome = rollback_locked(&client, database, migrations).await;
+    let _ = lock::release(&client, &owner_token).await;
+    outcome
+}
+
+async fn rollback_locked(
+    client: &Client,
+    database: &Database,
+    migrations: &[Migration],
+) -> Result<RollbackResult, AppError> {
+    let records = load_applied_records(client, false).await?;
     let target = select_rollback_target(migrations, &records)?;
 
     client.batch_execute(&target.down).await.map_err(|e| {
