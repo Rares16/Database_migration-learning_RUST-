@@ -278,18 +278,62 @@ async fn index() -> impl IntoResponse {
 /// without restarting the container. If your project persists data, this clears
 /// what was persisted too.
 async fn reset(State(shared_state): State<SharedState>) -> impl IntoResponse {
-    shared_state.lock().expect("state mutex poisoned").reset();
+    let (registered_databases, migrations) = {
+        let mut state_guard = shared_state.lock().expect("state mutex poisoned");
+        let databases_snapshot = state_guard.databases.clone();
+        let migrations_snapshot = state_guard.migrations.clone();
+        state_guard.reset();
+        (databases_snapshot, migrations_snapshot)
+    };
+
+    runner::reset_databases(&registered_databases, &migrations).await;
     StatusCode::NO_CONTENT
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
+    use axum::body::{Body, to_bytes};
     use axum::extract::FromRequest;
     use axum::http::Request;
     use serde_json::Value;
     use std::net::TcpListener;
+    use tower::ServiceExt;
+
+    async fn send_json_request(
+        app_router: &Router,
+        http_method: &str,
+        request_uri: &str,
+        json_body: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request_builder = Request::builder().method(http_method).uri(request_uri);
+        let request_body = match json_body {
+            Some(payload_text) => {
+                request_builder = request_builder.header("content-type", "application/json");
+                Body::from(payload_text.to_string())
+            }
+            None => Body::empty(),
+        };
+        let http_request = request_builder
+            .body(request_body)
+            .expect("request should build");
+
+        let http_response = app_router
+            .clone()
+            .oneshot(http_request)
+            .await
+            .expect("router call should succeed");
+        let http_status = http_response.status();
+        let body_bytes = to_bytes(http_response.into_body(), usize::MAX)
+            .await
+            .expect("body should be readable");
+        let parsed_body = if body_bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body_bytes).expect("body should be valid json")
+        };
+        (http_status, parsed_body)
+    }
 
     fn unreachable_postgres_dsn() -> String {
         let ephemeral_listener =
@@ -581,5 +625,114 @@ mod tests {
             .expect_err("unreachable database should return unprocessable");
 
         assert!(matches!(unreachable_error, AppError::Unprocessable(_)));
+    }
+
+    #[tokio::test]
+    async fn router_common_contract_routes_match_specification() {
+        let app_router = build_router(state::shared());
+
+        let (health_status, health_body) =
+            send_json_request(&app_router, "GET", "/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+        assert_eq!(health_body["status"], "ok");
+        assert!(health_body["uptime_seconds"].is_u64());
+
+        let (version_status, version_body) =
+            send_json_request(&app_router, "GET", "/version", None).await;
+        assert_eq!(version_status, StatusCode::OK);
+        assert_eq!(version_body["app"], "atad-project");
+
+        let index_request = Request::builder()
+            .method("GET")
+            .uri("/")
+            .body(Body::empty())
+            .expect("request should build");
+        let index_response = app_router
+            .clone()
+            .oneshot(index_request)
+            .await
+            .expect("router call should succeed");
+        assert_eq!(index_response.status(), StatusCode::OK);
+        let index_bytes = to_bytes(index_response.into_body(), usize::MAX)
+            .await
+            .expect("body should be readable");
+        let index_html = String::from_utf8(index_bytes.to_vec()).expect("utf8 html");
+        assert!(index_html.contains("Dodenciu Rares, group 1"));
+        assert!(index_html.contains("Project 11: Database Migration Manager"));
+
+        let (reset_status, _) = send_json_request(&app_router, "POST", "/reset", None).await;
+        assert_eq!(reset_status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn router_full_api_and_reset_lifecycle() {
+        let app_router = build_router(state::shared());
+        let unreachable_dsn = unreachable_postgres_dsn();
+
+        let (create_database_status, create_database_body) = send_json_request(
+            &app_router,
+            "POST",
+            "/databases",
+            Some(&format!(r#"{{"name":"dev","dsn":"{unreachable_dsn}"}}"#)),
+        )
+        .await;
+        assert_eq!(create_database_status, StatusCode::CREATED);
+        assert_eq!(create_database_body["id"], 1);
+
+        let (create_migration_status, create_migration_body) = send_json_request(
+            &app_router,
+            "POST",
+            "/migrations",
+            Some(r#"{"name":"create_users","up":"CREATE TABLE users (id int);","down":"DROP TABLE users;"}"#),
+        )
+        .await;
+        assert_eq!(create_migration_status, StatusCode::CREATED);
+        assert_eq!(create_migration_body["id"], 1);
+
+        let (update_migration_status, update_migration_body) = send_json_request(
+            &app_router,
+            "PUT",
+            "/migrations/1",
+            Some(r#"{"up":"CREATE TABLE users (id int, email text);","down":"DROP TABLE users;"}"#),
+        )
+        .await;
+        assert_eq!(update_migration_status, StatusCode::OK);
+        assert_ne!(
+            update_migration_body["checksum"],
+            create_migration_body["checksum"]
+        );
+
+        let (bad_id_status, bad_id_body) =
+            send_json_request(&app_router, "GET", "/databases/abc/status", None).await;
+        assert_eq!(bad_id_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_id_body["error"], "validation");
+
+        let (missing_status, missing_body) =
+            send_json_request(&app_router, "GET", "/databases/99/status", None).await;
+        assert_eq!(missing_status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_body["error"], "not_found");
+
+        let (apply_status, apply_body) = send_json_request(
+            &app_router,
+            "POST",
+            "/databases/1/apply",
+            Some(r#"{"dry_run":false}"#),
+        )
+        .await;
+        assert_eq!(apply_status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(apply_body["error"], "unprocessable");
+
+        let (reset_status, _) = send_json_request(&app_router, "POST", "/reset", None).await;
+        assert_eq!(reset_status, StatusCode::NO_CONTENT);
+
+        let (recreated_status, recreated_body) = send_json_request(
+            &app_router,
+            "POST",
+            "/databases",
+            Some(r#"{"name":"dev","dsn":"postgres://postgres:postgres@db:5432/dev?sslmode=disable"}"#),
+        )
+        .await;
+        assert_eq!(recreated_status, StatusCode::CREATED);
+        assert_eq!(recreated_body["id"], 1);
     }
 }

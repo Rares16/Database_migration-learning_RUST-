@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -536,6 +537,60 @@ async fn rollback_locked(
         database_id: target_database.id,
         rolled_back: MigrationSummary::from(rollback_target),
     })
+}
+
+pub async fn reset_databases(registered_databases: &[Database], migrations: &[Migration]) {
+    let mut visited_dsns = HashSet::new();
+    for target_database in registered_databases {
+        if !visited_dsns.insert(target_database.dsn.clone()) {
+            continue;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            reset_single_database(&target_database.dsn, migrations),
+        )
+        .await;
+    }
+}
+
+async fn reset_single_database(
+    database_dsn: &str,
+    migrations: &[Migration],
+) -> Result<(), AppError> {
+    let postgres_client = db::connect(database_dsn).await?;
+    if !bookkeeping_table_exists(&postgres_client).await? {
+        let _ = postgres_client
+            .batch_execute("DROP TABLE IF EXISTS _atad_migration_lock")
+            .await;
+        return Ok(());
+    }
+
+    let applied_records = load_applied_records(&postgres_client, false).await?;
+    let mut applied_list: Vec<&AppliedRecord> = applied_records
+        .values()
+        .filter(|applied_record| applied_record.state == "applied")
+        .collect();
+    applied_list.sort_by(|left_record, right_record| {
+        right_record
+            .applied_at
+            .cmp(&left_record.applied_at)
+            .then_with(|| right_record.ordering_key.cmp(&left_record.ordering_key))
+            .then_with(|| right_record.migration_id.cmp(&left_record.migration_id))
+    });
+
+    for applied_record in applied_list {
+        if let Some(migration) = migrations
+            .iter()
+            .find(|candidate| candidate.id == applied_record.migration_id)
+        {
+            let _ = postgres_client.batch_execute(&migration.down).await;
+        }
+    }
+
+    let _ = postgres_client
+        .batch_execute("DROP TABLE IF EXISTS _atad_migrations, _atad_migration_lock")
+        .await;
+    Ok(())
 }
 
 async fn load_applied_records(

@@ -13,6 +13,9 @@ chrono = "0.4"
 sha2 = "0.10"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
 [profile.release]
 # Smaller binary, which matters for the image size threshold.
 strip = true
