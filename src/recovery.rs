@@ -11,6 +11,7 @@ pub enum ExpectedObject {
     Table(String),
     Column { table: String, column: String },
     Index(String),
+    View(String),
 }
 
 impl ExpectedObject {
@@ -19,6 +20,7 @@ impl ExpectedObject {
             Self::Table(table_name) => format!("table {table_name}"),
             Self::Column { table, column } => format!("column {table}.{column}"),
             Self::Index(index_name) => format!("index {index_name}"),
+            Self::View(view_name) => format!("view {view_name}"),
         }
     }
 }
@@ -28,6 +30,7 @@ pub struct ObservedSchema {
     pub tables: HashSet<String>,
     pub columns: HashSet<(String, String)>,
     pub indexes: HashSet<String>,
+    pub views: HashSet<String>,
 }
 
 impl ObservedSchema {
@@ -38,6 +41,7 @@ impl ObservedSchema {
                 self.columns.contains(&(table.clone(), column.clone()))
             }
             ExpectedObject::Index(index_name) => self.indexes.contains(index_name),
+            ExpectedObject::View(view_name) => self.views.contains(view_name),
         }
     }
 }
@@ -68,12 +72,14 @@ type StatementParser = fn(&[&str], &[String]) -> Option<ExpectedObject>;
 const DDL_PARSERS: &[StatementParser] = &[
     parse_create_table,
     parse_create_index,
+    parse_create_view,
     parse_alter_table_add_column,
 ];
 
 pub fn extract_expected_objects(up_sql: &str) -> Vec<ExpectedObject> {
+    let cleaned_sql = strip_sql_comments(up_sql);
     let mut expected_objects = Vec::new();
-    for sql_statement in up_sql.split(';') {
+    for sql_statement in cleaned_sql.split(';') {
         if let Some(parsed_object) = parse_statement(sql_statement)
             && !expected_objects.contains(&parsed_object)
         {
@@ -81,6 +87,40 @@ pub fn extract_expected_objects(up_sql: &str) -> Vec<ExpectedObject> {
         }
     }
     expected_objects
+}
+
+fn strip_sql_comments(raw_sql: &str) -> String {
+    let mut cleaned_sql = String::with_capacity(raw_sql.len());
+    let sql_bytes = raw_sql.as_bytes();
+    let mut byte_index = 0;
+
+    while byte_index < sql_bytes.len() {
+        if sql_bytes[byte_index] == b'-' && sql_bytes.get(byte_index + 1) == Some(&b'-') {
+            byte_index += 2;
+            while byte_index < sql_bytes.len() && sql_bytes[byte_index] != b'\n' {
+                byte_index += 1;
+            }
+            cleaned_sql.push(' ');
+        } else if sql_bytes[byte_index] == b'/' && sql_bytes.get(byte_index + 1) == Some(&b'*') {
+            byte_index += 2;
+            while byte_index + 1 < sql_bytes.len()
+                && !(sql_bytes[byte_index] == b'*' && sql_bytes[byte_index + 1] == b'/')
+            {
+                byte_index += 1;
+            }
+            byte_index = (byte_index + 2).min(sql_bytes.len());
+            cleaned_sql.push(' ');
+        } else {
+            let current_char = raw_sql[byte_index..]
+                .chars()
+                .next()
+                .expect("char should exist at valid index");
+            cleaned_sql.push(current_char);
+            byte_index += current_char.len_utf8();
+        }
+    }
+
+    cleaned_sql
 }
 
 fn parse_statement(sql_statement: &str) -> Option<ExpectedObject> {
@@ -167,6 +207,26 @@ fn parse_create_index(raw_tokens: &[&str], uppercase_tokens: &[String]) -> Optio
 
     let index_token = raw_tokens.get(token_index)?;
     Some(ExpectedObject::Index(normalize_ident(index_token)))
+}
+
+fn parse_create_view(raw_tokens: &[&str], uppercase_tokens: &[String]) -> Option<ExpectedObject> {
+    if !token_equals(uppercase_tokens, 0, "CREATE") {
+        return None;
+    }
+
+    let mut token_index = 1;
+    if token_equals(uppercase_tokens, token_index, "OR")
+        && token_equals(uppercase_tokens, token_index + 1, "REPLACE")
+    {
+        token_index += 2;
+    }
+    if !token_equals(uppercase_tokens, token_index, "VIEW") {
+        return None;
+    }
+
+    token_index = skip_if_not_exists(uppercase_tokens, token_index + 1);
+    let view_token = raw_tokens.get(token_index)?;
+    Some(ExpectedObject::View(normalize_ident(view_token)))
 }
 
 fn parse_alter_table_add_column(
@@ -297,12 +357,33 @@ pub async fn inspect_database_schema(postgres_client: &Client) -> Result<Observe
     let tables = load_public_tables(postgres_client).await?;
     let columns = load_public_columns(postgres_client).await?;
     let indexes = load_public_indexes(postgres_client).await?;
+    let views = load_public_views(postgres_client).await?;
 
     Ok(ObservedSchema {
         tables,
         columns,
         indexes,
+        views,
     })
+}
+
+async fn load_public_views(postgres_client: &Client) -> Result<HashSet<String>, AppError> {
+    let view_rows = postgres_client
+        .query(
+            "SELECT table_name FROM information_schema.views WHERE table_schema = 'public'",
+            &[],
+        )
+        .await
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect views: {query_error}"))
+        })?;
+
+    let mut public_views = HashSet::new();
+    for view_row in view_rows {
+        let view_name: String = view_row.get(0);
+        public_views.insert(view_name.to_ascii_lowercase());
+    }
+    Ok(public_views)
 }
 
 async fn load_public_tables(postgres_client: &Client) -> Result<HashSet<String>, AppError> {
@@ -395,9 +476,12 @@ mod tests {
     #[test]
     fn extract_expected_objects_parses_tables_columns_and_indexes() {
         let up_sql = r#"
+            -- header comment
             CREATE TABLE IF NOT EXISTS public."Users" (id int primary key);
+            /* inline block comment */
             ALTER TABLE users ADD COLUMN IF NOT EXISTS email text;
             CREATE UNIQUE INDEX CONCURRENTLY idx_users_email ON users (email);
+            CREATE OR REPLACE VIEW active_users AS SELECT id FROM users;
         "#;
 
         let extracted_objects = extract_expected_objects(up_sql);
@@ -410,6 +494,7 @@ mod tests {
                     column: "email".into(),
                 },
                 ExpectedObject::Index("idx_users_email".into()),
+                ExpectedObject::View("active_users".into()),
             ]
         );
     }

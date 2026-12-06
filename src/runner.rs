@@ -181,8 +181,14 @@ pub async fn get_status(
 ) -> Result<DatabaseStatus, AppError> {
     let postgres_client = db::connect(&target_database.dsn).await?;
     let mut applied_records = load_applied_records(&postgres_client, false).await?;
-    let interrupted_reports =
-        reconcile_interrupted(&postgres_client, migrations, &mut applied_records, true).await?;
+    let interrupted_reports = reconcile_interrupted(
+        &postgres_client,
+        migrations,
+        &mut applied_records,
+        true,
+        true,
+    )
+    .await?;
 
     Ok(evaluate_status(
         target_database.id,
@@ -238,8 +244,14 @@ async fn preview_apply(
     migrations: &[Migration],
 ) -> Result<ApplyResult, AppError> {
     let mut applied_records = load_applied_records(postgres_client, false).await?;
-    let interrupted_reports =
-        reconcile_interrupted(postgres_client, migrations, &mut applied_records, false).await?;
+    let interrupted_reports = reconcile_interrupted(
+        postgres_client,
+        migrations,
+        &mut applied_records,
+        false,
+        true,
+    )
+    .await?;
     ensure_no_interrupted_partial(&interrupted_reports)?;
     let database_status = evaluate_status(
         target_database.id,
@@ -264,8 +276,14 @@ async fn apply_locked(
     owner_token: &str,
 ) -> Result<ApplyResult, AppError> {
     let mut applied_records = load_applied_records(postgres_client, true).await?;
-    let interrupted_reports =
-        reconcile_interrupted(postgres_client, migrations, &mut applied_records, true).await?;
+    let interrupted_reports = reconcile_interrupted(
+        postgres_client,
+        migrations,
+        &mut applied_records,
+        true,
+        false,
+    )
+    .await?;
     ensure_no_interrupted_partial(&interrupted_reports)?;
     let database_status = evaluate_status(
         target_database.id,
@@ -340,6 +358,7 @@ async fn reconcile_interrupted(
     migrations: &[Migration],
     applied_records: &mut BTreeMap<u64, AppliedRecord>,
     repair_bookkeeping: bool,
+    skip_if_actively_locked: bool,
 ) -> Result<Vec<InterruptedMigrationReport>, AppError> {
     let applying_ids: Vec<u64> = applied_records
         .values()
@@ -348,6 +367,10 @@ async fn reconcile_interrupted(
         .collect();
 
     if applying_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if skip_if_actively_locked && lock::is_actively_locked(postgres_client).await? {
         return Ok(Vec::new());
     }
 
@@ -786,5 +809,53 @@ mod tests {
         let rollback_error = select_rollback_target(&migrations, &applied_records)
             .expect_err("empty history should fail");
         assert!(matches!(rollback_error, AppError::Unprocessable(_)));
+    }
+
+    #[test]
+    fn interrupted_partial_migration_blocks_apply_and_hides_from_pending() {
+        let migration = sample_migration(1, "20261206-000001", "create_tables");
+        let migrations = vec![migration.clone()];
+
+        let mut applied_records = BTreeMap::new();
+        applied_records.insert(
+            1,
+            AppliedRecord {
+                migration_id: 1,
+                ordering_key: migration.ordering_key.clone(),
+                name: migration.name.clone(),
+                checksum: migration.checksum.clone(),
+                state: "applying".into(),
+                applied_at: None,
+            },
+        );
+
+        let partial_report = InterruptedMigrationReport {
+            id: 1,
+            ordering_key: migration.ordering_key,
+            name: migration.name,
+            bookkeeping_state: "applying".into(),
+            observed_state: ObservedState::Partial,
+            found_objects: vec!["table users".into()],
+            missing_objects: vec!["table posts".into()],
+            repaired: false,
+            message: "migration 1 (create_tables) is partially applied".into(),
+        };
+
+        let database_status = evaluate_status(
+            1,
+            &migrations,
+            &applied_records,
+            std::slice::from_ref(&partial_report),
+        );
+        assert!(database_status.pending.is_empty());
+        assert_eq!(database_status.interrupted.len(), 1);
+        assert_eq!(
+            database_status.interrupted[0].observed_state,
+            ObservedState::Partial
+        );
+
+        let conflict_error = ensure_no_interrupted_partial(&[partial_report])
+            .expect_err("partial interrupted migration must return conflict");
+        assert!(matches!(conflict_error, AppError::Conflict(_)));
     }
 }

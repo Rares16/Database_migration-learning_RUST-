@@ -735,4 +735,49 @@ mod tests {
         assert_eq!(recreated_status, StatusCode::CREATED);
         assert_eq!(recreated_body["id"], 1);
     }
+
+    #[tokio::test]
+    async fn router_returns_contract_errors_for_edge_cases() {
+        let app_router = build_router(state::shared());
+        let unreachable_dsn = unreachable_postgres_dsn();
+
+        let (create_status, _) = send_json_request(
+            &app_router,
+            "POST",
+            "/databases",
+            Some(&format!(r#"{{"name":"dev","dsn":"{unreachable_dsn}"}}"#)),
+        )
+        .await;
+        assert_eq!(create_status, StatusCode::CREATED);
+
+        let (bad_apply_status, bad_apply_body) =
+            send_json_request(&app_router, "POST", "/databases/1/apply", Some("{}")).await;
+        assert_eq!(bad_apply_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_apply_body["error"], "validation");
+
+        let (bad_migration_id_status, bad_migration_id_body) = send_json_request(
+            &app_router,
+            "PUT",
+            "/migrations/abc",
+            Some(r#"{"up":"SELECT 1;","down":"SELECT 1;"}"#),
+        )
+        .await;
+        assert_eq!(bad_migration_id_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_migration_id_body["error"], "validation");
+
+        let (missing_rollback_status, missing_rollback_body) =
+            send_json_request(&app_router, "POST", "/databases/99/rollback", None).await;
+        assert_eq!(missing_rollback_status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_rollback_body["error"], "not_found");
+
+        let (dry_run_status, dry_run_body) = send_json_request(
+            &app_router,
+            "POST",
+            "/databases/1/apply",
+            Some(r#"{"dry_run":true}"#),
+        )
+        .await;
+        assert_eq!(dry_run_status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(dry_run_body["error"], "unprocessable");
+    }
 }

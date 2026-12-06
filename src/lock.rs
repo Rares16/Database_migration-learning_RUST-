@@ -95,6 +95,36 @@ pub async fn release(postgres_client: &Client, owner_token: &str) -> Result<(), 
     Ok(())
 }
 
+pub async fn is_actively_locked(postgres_client: &Client) -> Result<bool, AppError> {
+    let table_exists: bool = postgres_client
+        .query_one(
+            "SELECT to_regclass('_atad_migration_lock') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to inspect lock table: {query_error}"))
+        })?
+        .get(0);
+
+    if !table_exists {
+        return Ok(false);
+    }
+
+    let current_time = Utc::now();
+    let active_row = postgres_client
+        .query_opt(
+            "SELECT lock_id FROM _atad_migration_lock WHERE lock_id = $1 AND expires_at > $2",
+            &[&LOCK_ROW_ID, &current_time],
+        )
+        .await
+        .map_err(|query_error| {
+            AppError::Unprocessable(format!("failed to read lock table: {query_error}"))
+        })?;
+
+    Ok(active_row.is_some())
+}
+
 async fn ensure_lock_table(postgres_client: &Client) -> Result<(), AppError> {
     postgres_client
         .batch_execute(
