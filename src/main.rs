@@ -779,5 +779,24 @@ mod tests {
         .await;
         assert_eq!(dry_run_status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(dry_run_body["error"], "unprocessable");
+
+        let (create_migration_status, _) = send_json_request(
+            &app_router,
+            "POST",
+            "/migrations",
+            Some(r#"{"name":"create_users","up":"CREATE TABLE users (id int);","down":"DROP TABLE users;"}"#),
+        )
+        .await;
+        assert_eq!(create_migration_status, StatusCode::CREATED);
+
+        let (empty_name_update_status, empty_name_update_body) = send_json_request(
+            &app_router,
+            "PUT",
+            "/migrations/1",
+            Some(r#"{"name":"   ","up":"SELECT 1;","down":"SELECT 1;"}"#),
+        )
+        .await;
+        assert_eq!(empty_name_update_status, StatusCode::BAD_REQUEST);
+        assert_eq!(empty_name_update_body["error"], "validation");
     }
 }

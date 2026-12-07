@@ -858,4 +858,84 @@ mod tests {
             .expect_err("partial interrupted migration must return conflict");
         assert!(matches!(conflict_error, AppError::Conflict(_)));
     }
+
+    #[test]
+    fn select_rollback_target_breaks_timestamp_ties_by_ordering_key_and_id() {
+        let first_migration = sample_migration(1, "20261207-000001", "first");
+        let second_migration = sample_migration(2, "20261207-000002", "second");
+        let migrations = vec![first_migration, second_migration];
+
+        let shared_timestamp = DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+
+        let mut applied_records = BTreeMap::new();
+        applied_records.insert(
+            1,
+            AppliedRecord {
+                migration_id: 1,
+                ordering_key: "20261207-000001".into(),
+                name: "first".into(),
+                checksum: "sum-1".into(),
+                state: "applied".into(),
+                applied_at: Some(shared_timestamp),
+            },
+        );
+        applied_records.insert(
+            2,
+            AppliedRecord {
+                migration_id: 2,
+                ordering_key: "20261207-000002".into(),
+                name: "second".into(),
+                checksum: "sum-2".into(),
+                state: "applied".into(),
+                applied_at: Some(shared_timestamp),
+            },
+        );
+
+        let rollback_target = select_rollback_target(&migrations, &applied_records)
+            .expect("tie-broken target should exist");
+        assert_eq!(rollback_target.id, 2);
+    }
+
+    #[test]
+    fn repaired_interrupted_migration_still_reports_checksum_drift() {
+        let mut migration = sample_migration(1, "20261207-000001", "create_users");
+        migration.checksum = "edited-sum".into();
+        let migrations = vec![migration.clone()];
+
+        let applied_at = DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+        let mut applied_records = BTreeMap::new();
+        applied_records.insert(
+            1,
+            AppliedRecord {
+                migration_id: 1,
+                ordering_key: migration.ordering_key.clone(),
+                name: migration.name.clone(),
+                checksum: "original-sum".into(),
+                state: "applied".into(),
+                applied_at: Some(applied_at),
+            },
+        );
+
+        let repaired_report = InterruptedMigrationReport {
+            id: 1,
+            ordering_key: migration.ordering_key,
+            name: migration.name,
+            bookkeeping_state: "applying".into(),
+            observed_state: ObservedState::Applied,
+            found_objects: vec!["table users".into()],
+            missing_objects: Vec::new(),
+            repaired: true,
+            message: "repaired".into(),
+        };
+
+        let database_status = evaluate_status(1, &migrations, &applied_records, &[repaired_report]);
+        assert_eq!(database_status.applied.len(), 1);
+        assert_eq!(database_status.drifted.len(), 1);
+        assert_eq!(database_status.interrupted.len(), 1);
+        assert!(database_status.interrupted[0].repaired);
+    }
 }
