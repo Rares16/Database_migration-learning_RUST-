@@ -73,6 +73,7 @@ fn build_router(shared_state: SharedState) -> Router {
         .route("/health", get(health))
         .route("/", get(index))
         .route("/reset", post(reset))
+        .fallback(not_found_fallback)
         .with_state(shared_state)
     // ---- your own routes go above ------------------------------------------
 }
@@ -246,6 +247,10 @@ async fn rollback_database(
         snapshot_database_and_migrations(&shared_state, database_id)?;
     let rollback_result = runner::rollback_last_migration(&target_database, &migrations).await?;
     Ok((StatusCode::OK, Json(rollback_result)))
+}
+
+async fn not_found_fallback() -> AppError {
+    AppError::NotFound("route not found".into())
 }
 
 async fn version_route() -> impl IntoResponse {
@@ -798,5 +803,10 @@ mod tests {
         .await;
         assert_eq!(empty_name_update_status, StatusCode::BAD_REQUEST);
         assert_eq!(empty_name_update_body["error"], "validation");
+
+        let (unknown_route_status, unknown_route_body) =
+            send_json_request(&app_router, "GET", "/unknown", None).await;
+        assert_eq!(unknown_route_status, StatusCode::NOT_FOUND);
+        assert_eq!(unknown_route_body["error"], "not_found");
     }
 }
